@@ -49,8 +49,11 @@ edits are new text, written as UTF-8."
   (make-raw-header-text :octets (map '(vector (unsigned-byte 8)) #'char-code string)))
 
 (defun %raw-text (raw)
-  "RAW-HEADER-TEXT RAW as a fresh string, one character per octet."
-  (map 'string #'code-char (raw-header-text-octets raw)))
+  "RAW-HEADER-TEXT RAW as a fresh string of CHARACTER (any character can be
+stored in it), one character per octet."
+  (let* ((octets (raw-header-text-octets raw))
+         (text (make-string (length octets) :element-type 'character)))
+    (map-into text #'code-char octets)))
 
 (defun header-text (value)
   "Header or parameter VALUE as a string: a string as it is, a

@@ -45,9 +45,11 @@
 (deftest a-destructive-edit-of-header-value-leaves-the-field
   ;; 0.3.6: HEADER-VALUE returned the marked string itself; adding a
   ;; character above U+00FF to it sent the whole field out as UTF-8.
+  ;; Called through its symbol so no compiler derives a string type for it.
   (let* ((e (%r37-raw-message))
-         (text (header-value e "subject")))
-    (setf (char text 0) (code-char #x4E2D))
+         (text (funcall 'header-value e "subject")))
+    (ok (typep text '(array character (*))) "a string of CHARACTER")
+    (setf (aref text 0) (code-char #x4E2D))
     (ok (search (%r2-octets "Subject: " +r37-privet+ 13 10) (print-mime-octets e))
         "the Subject still goes out as its octets")))
 
