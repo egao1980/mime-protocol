@@ -12,38 +12,58 @@
   (typep object 'media-type))
 
 (defun make-media-type (type subtype &optional parameters)
+  "A media type TYPE/SUBTYPE with PARAMETERS, an alist of (name . value).
+TYPE, SUBTYPE and each parameter name must be an RFC 9110 token (\"*\"
+included, for Accept patterns), a value a string or a RAW-HEADER-TEXT:
+anything else signals MIME-ENCODE-ERROR, since it could not be written as one
+Content-Type field."
+  (%check-token type "type")
+  (%check-token subtype "subtype")
   (make-instance 'media-type
                  :type (string-downcase type)
                  :subtype (string-downcase subtype)
-                 :parameters (mapcar (lambda (p)
-                                       (cons (string-downcase (car p)) (cdr p)))
-                                     parameters)))
+                 :parameters (%checked-parameters parameters)))
 
 ;;; Raw header text. A parsed header field whose octets are not UTF-8 is
-;;; kept as one character per octet, and so are the non-ASCII parameter
-;;; values parsed out of it. The raw state belongs to that value object, not
-;;; to a field name or an entity: two fields of one name each keep their own,
-;;; a field moved to another entity takes it along, and a new value (SET-HEADER)
-;;; has none. The table is weak on its keys where the Lisp offers that.
+;;; kept as a RAW-HEADER-TEXT of those octets, and so are the non-ASCII
+;;; parameter values parsed out of it. The raw state is the value's type
+;;; (0.3.7, #25), not a mark on a string's identity: two fields of one name
+;;; each keep their own, a field moved or copied takes it along, and a new
+;;; value (SET-HEADER, any string) has none.
 
-(defvar *raw-values*
-  #+sbcl (make-hash-table :test 'eq :weakness :key :synchronized t)
-  #+(or ecl abcl) (make-hash-table :test 'eq :weakness :key)
-  #+(or ccl clisp) (make-hash-table :test 'eq :weak :key)
-  #+lispworks (make-hash-table :test 'eq :weak-kind :key)
-  #+allegro (make-hash-table :test 'eq :weak-keys t)
-  #-(or sbcl ecl abcl ccl clisp lispworks allegro) (make-hash-table :test 'eq)
-  "Raw value strings → T. See %MARK-RAW.")
+(defstruct (raw-header-text (:copier nil) (:predicate raw-header-text-p))
+  "Header text whose octets were not UTF-8, kept as those OCTETS: a parsed
+field (or a parameter value parsed out of one) that PRINT-MIME writes back
+octet for octet, so a relay keeps it. The state is the type, not the
+identity of a string: copying the header alist, moving a field to another
+entity, or printing the value readably and reading it back keeps it, while
+the text a caller gets (HEADER-VALUE, HEADER-TEXT) is a fresh string whose
+edits are new text, written as UTF-8."
+  (octets (make-array 0 :element-type '(unsigned-byte 8)) :type vector :read-only t))
+
+(defmethod make-load-form ((object raw-header-text) &optional environment)
+  (make-load-form-saving-slots object :environment environment))
 
 (defun %mark-raw (string)
-  "Record STRING (one character per octet) as raw parsed header text, which
-PRINT-MIME writes back as those octets. → STRING."
-  (setf (gethash string *raw-values*) t)
-  string)
+  "STRING, one character per octet, as RAW-HEADER-TEXT of those octets."
+  (make-raw-header-text :octets (map '(vector (unsigned-byte 8)) #'char-code string)))
+
+(defun %raw-text (raw)
+  "RAW-HEADER-TEXT RAW as a fresh string, one character per octet."
+  (map 'string #'code-char (raw-header-text-octets raw)))
+
+(defun header-text (value)
+  "Header or parameter VALUE as a string: a string as it is, a
+RAW-HEADER-TEXT as its ISO-8859-1 reading (a fresh string, one character per
+octet), NIL as NIL."
+  (etypecase value
+    (null nil)
+    (string value)
+    (raw-header-text (%raw-text value))))
 
 (defun %raw-value-p (value)
-  "Is VALUE a string %MARK-RAW recorded?"
-  (and (stringp value) (values (gethash value *raw-values*))))
+  "Is VALUE raw header text (RAW-HEADER-TEXT)?"
+  (raw-header-text-p value))
 
 (defvar *octet-parameters* nil
   "True while a Content-Type or Content-Disposition that holds a raw
@@ -52,11 +72,35 @@ then written as octets, one character each (a raw one as it is, any other as
 its UTF-8), so the whole field can go out as octets.")
 
 (defun %parameter-text (value)
-  "VALUE as a plain parameter is written: as it is, or as octets under
+  "VALUE as a plain parameter is written: a raw one as its octets, one
+character each; any other as it is, or as its UTF-8 octets under
 *OCTET-PARAMETERS*."
-  (if (and *octet-parameters* (not (%raw-value-p value)))
-      (%octet-string value)
-      value))
+  (cond
+    ((%raw-value-p value) (%raw-text value))
+    (*octet-parameters* (%octet-string value))
+    (t value)))
+
+(defun %check-token (string what)
+  "Signal MIME-ENCODE-ERROR unless STRING is an RFC 9110 token. → STRING."
+  (unless (and (stringp string) (plusp (length string)) (every #'%tchar-p string))
+    (error 'mime-encode-error
+           :message (format nil "the ~A ~S is not an RFC 9110 token" what string)))
+  string)
+
+(defun %checked-parameters (parameters)
+  "PARAMETERS, an alist, with lowercase names, each name checked as a token
+and each value a string or RAW-HEADER-TEXT (else MIME-ENCODE-ERROR)."
+  (mapcar (lambda (p)
+            (unless (consp p)
+              (error 'mime-encode-error
+                     :message (format nil "parameter ~S is not a (name . value) pair" p)))
+            (%check-token (car p) "parameter name")
+            (unless (typep (cdr p) '(or string raw-header-text))
+              (error 'mime-encode-error
+                     :message (format nil "parameter ~A: value ~S is not a string"
+                                      (car p) (cdr p))))
+            (cons (string-downcase (car p)) (cdr p)))
+          parameters))
 
 (defun %ows-p (char)
   (or (char= char #\Space) (char= char #\Tab)))
@@ -104,9 +148,25 @@ its UTF-8), so the whole field can go out as octets.")
       (%read-quoted-string string start)
       (%read-token string start)))
 
+(defun %raw-parameters (parameters raw-p)
+  "PARAMETERS parsed out of a field; when RAW-P (the field was not UTF-8),
+each non-ASCII value becomes RAW-HEADER-TEXT of its octets."
+  (if raw-p
+      (mapcar (lambda (p)
+                (if (and (stringp (cdr p)) (notevery (lambda (c) (< (char-code c) 128)) (cdr p)))
+                    (cons (car p) (%mark-raw (cdr p)))
+                    p))
+              parameters)
+      parameters))
+
 (defun parse-media-type (source)
-  "Parse a Content-Type / media-type string. Signals MIME-PARSE-ERROR."
-  (let* ((string (string-trim '(#\Space #\Tab #\Return #\Newline) source))
+  "Parse a Content-Type / media-type SOURCE, a string or a RAW-HEADER-TEXT
+(a parsed field that was not UTF-8: each non-ASCII parameter value parsed
+out of it is a RAW-HEADER-TEXT too). RFC 2231 continuations (name*0=...;
+name*1=...) are joined into one parameter, as for Content-Disposition.
+Signals MIME-PARSE-ERROR."
+  (let* ((raw-p (%raw-value-p source))
+         (string (string-trim '(#\Space #\Tab #\Return #\Newline) (header-text source)))
          (i 0)
          type subtype parameters)
     (when (zerop (length string))
@@ -139,20 +199,23 @@ its UTF-8), so the whole field can go out as octets.")
     (make-instance 'media-type
                    :type type
                    :subtype subtype
-                   :parameters (nreverse parameters))))
+                   :parameters (%raw-parameters
+                                (%join-continuations (nreverse parameters) raw-p)
+                                raw-p))))
 
 (defun %check-header-text (value)
-  "Refuse control characters (CR, LF, NUL, ...; HTAB is allowed) in a header
-   parameter value: a CR or LF would end the header line and let the rest of
-   VALUE forge further headers."
-  (let ((bad (find-if (lambda (c)
-                        (let ((code (char-code c)))
-                          (or (and (< code 32) (/= code 9)) (= code 127))))
-                      value)))
+  "Refuse in a header parameter VALUE what PRINT-MIME refuses in any field
+value (%HEADER-CONTROL-P: C0 controls other than HTAB, and DEL): a CR or LF
+would end the header line and let the rest of VALUE forge further headers,
+and readers such as Python's email break lines at VT, FF, FS, GS and RS too.
+Signals MIME-HEADER-ERROR (a MIME-ENCODE-ERROR); PRINT-MIME offers USE-VALUE
+for the whole field."
+  (let ((bad (find-if #'%header-control-p value)))
     (when bad
-      (error 'mime-encode-error
-             :message (format nil "control character U+~4,'0X in header parameter ~S"
-                              (char-code bad) value))))
+      (error 'mime-header-error
+             :value value
+             :message (format nil "~A in header parameter ~S"
+                              (%char-description bad) value))))
   value)
 
 (defun %quote-parameter-value (value)
@@ -168,20 +231,33 @@ its UTF-8), so the whole field can go out as octets.")
         (write-char #\" o))))
 
 (defun format-media-type (media-type)
-  "Serialize MEDIA-TYPE to a Content-Type string."
+  "Serialize MEDIA-TYPE to a Content-Type string. Parameters are written as
+FORMAT-CONTENT-DISPOSITION writes them outside form-data: a repeated name
+once (the first, as readers take it), a non-ASCII or long value as an RFC
+2231 NAME*=UTF-8''... ext-value, continued NAME*0*=...; NAME*1*=... when
+long, so the field folds within 998 (Python's EmailMessage does the same).
+boundary and charset are always written plain: readers do not join them."
   (check-type media-type media-type)
-  (with-output-to-string (o)
-    (write-string (media-type-type media-type) o)
-    (write-char #\/ o)
-    (write-string (media-type-subtype media-type) o)
-    (dolist (p (media-type-parameters media-type))
-      (write-string "; " o)
-      (write-string (car p) o)
-      (write-char #\= o)
-      (write-string (%quote-parameter-value (%parameter-text (cdr p))) o))))
+  (let ((type (media-type-essentials media-type)))
+    (with-output-to-string (o)
+      (write-string type o)
+      (%write-parameters o type (media-type-parameters media-type) '("boundary" "charset")))))
 
 (defun media-type-parameter (media-type name)
-  (cdr (assoc (string-downcase name) (media-type-parameters media-type) :test #'string=)))
+  "The value of MEDIA-TYPE's parameter NAME as a string (see HEADER-TEXT), or
+NIL. Without a plain NAME, an RFC 2231 NAME* (as FORMAT-MEDIA-TYPE writes a
+non-ASCII or long value, joined from its continuations on parse) is decoded,
+as Python's get_param reads it; one that does not decode signals
+MIME-PARSE-ERROR."
+  (let* ((name (string-downcase name))
+         (parameters (media-type-parameters media-type))
+         (cell (assoc name parameters :test #'string=))
+         (star (and (null cell)
+                    (not (%ext-parameter-p name))
+                    (assoc (concatenate 'string name "*") parameters :test #'string=))))
+    (cond
+      (cell (header-text (cdr cell)))
+      (star (%parse-rfc5987 (header-text (cdr star)))))))
 
 (defun media-type-charset (media-type)
   (media-type-parameter media-type "charset"))
@@ -204,5 +280,5 @@ its UTF-8), so the whole field can go out as octets.")
          (or (string= (media-type-subtype p) "*")
              (string= (media-type-subtype p) (media-type-subtype c)))
          (every (lambda (pair)
-                  (equal (media-type-parameter c (car pair)) (cdr pair)))
+                  (equal (media-type-parameter c (car pair)) (header-text (cdr pair))))
                 (media-type-parameters p)))))

@@ -11,11 +11,13 @@
   (typep object 'content-disposition))
 
 (defun make-content-disposition (type &optional parameters)
+  "A Content-Disposition of TYPE with PARAMETERS, an alist of (name . value).
+TYPE and each parameter name must be an RFC 9110 token, a value a string or a
+RAW-HEADER-TEXT: anything else signals MIME-ENCODE-ERROR."
+  (%check-token type "disposition type")
   (make-instance 'content-disposition
                  :type (string-downcase type)
-                 :parameters (mapcar (lambda (p)
-                                       (cons (string-downcase (car p)) (cdr p)))
-                                     parameters)))
+                 :parameters (%checked-parameters parameters)))
 
 (defun %hex-digit-p (char)
   (or (digit-char-p char)
@@ -135,27 +137,43 @@ charset signals MIME-PARSE-ERROR."
                  (write-char (code-char b) o)
                  (format o "%~2,'0X" b)))))
 
-(defun %join-segments (base segments)
+(defun %octet-attr-encode (text)
+  "TEXT, one character per octet (raw header text), with every octet
+outside attr-char as %XX."
+  (with-output-to-string (o)
+    (loop for c across text
+          for b = (char-code c)
+          do (if (and (< b 128) (%attr-char-p c))
+                 (write-char c o)
+                 (format o "%~2,'0X" b)))))
+
+(defun %join-segments (base segments &optional raw-p)
   "SEGMENTS, (index encoded-p value) in order, as one parameter: BASE* with
 an ext-value when a segment is encoded (plain ones %-encoded into it), else
-BASE with the values joined."
-  (if (notany #'second segments)
-      (cons base (format nil "~{~A~}" (mapcar #'third segments)))
-      (cons (concatenate 'string base "*")
-            (with-output-to-string (o)
-              (loop for (index encoded-p value) in segments
-                    do (cond
-                         (encoded-p (write-string value o))
-                         ((zerop index)
-                          (write-string "utf-8''" o)
-                          (write-string (%attr-encode value) o))
-                         (t (write-string (%attr-encode value) o))))))))
+BASE with the values joined. RAW-P: the field was not UTF-8, so a plain
+segment's characters are its octets and are %-encoded as they are, not as
+UTF-8 (Python reads filename*0*=UTF-8''%41; filename*1=\"<E9>.txt\" as the
+octets 41 E9 ...)."
+  (flet ((encode (value)
+           (if raw-p (%octet-attr-encode value) (%attr-encode value))))
+    (if (notany #'second segments)
+        (cons base (format nil "~{~A~}" (mapcar #'third segments)))
+        (cons (concatenate 'string base "*")
+              (with-output-to-string (o)
+                (loop for (index encoded-p value) in segments
+                      do (cond
+                           (encoded-p (write-string value o))
+                           ((zerop index)
+                            (write-string "utf-8''" o)
+                            (write-string (encode value) o))
+                           (t (write-string (encode value) o)))))))))
 
-(defun %join-continuations (parameters)
+(defun %join-continuations (parameters &optional raw-p)
   "PARAMETERS with each set of RFC 2231 continuations (NAME*0..NAME*n, any
 of them NAME*k* for an encoded one) joined into one parameter at the place
 of its first segment. A set that does not run 0, 1, ... without a gap or a
-repeat is kept as it came."
+repeat is kept as it came. RAW-P: the field was not UTF-8 (see
+%JOIN-SEGMENTS)."
   (let ((sets (make-hash-table :test #'equal)))
     (loop for (name . value) in parameters
           do (multiple-value-bind (base index encoded-p) (%continuation-name name)
@@ -175,7 +193,7 @@ repeat is kept as it came."
                       ((loop for segment in segments
                              for i from 0
                              always (= i (first segment)))
-                       (push (%join-segments base segments) out)
+                       (push (%join-segments base segments raw-p) out)
                        (push base joined))
                       (t (push parameter out)))))))))))
 
@@ -208,7 +226,9 @@ filename* that reads as the filename itself is kept."
          "a filename* that differs from its filename (RFC 7578 4.2)")))))
 
 (defun parse-content-disposition (source)
-  "Parse a Content-Disposition value (RFC 6266). Quoted parameter values
+  "Parse a Content-Disposition value (RFC 6266), a string or a
+RAW-HEADER-TEXT (a parsed field that was not UTF-8: each non-ASCII parameter
+value parsed out of it is a RAW-HEADER-TEXT too). Quoted parameter values
    take RFC 822 quoted-pairs, except name and filename in a form-data
    disposition, which are read the way browsers write them (see
    %READ-FORM-DATA-VALUE). RFC 2231 continuations (filename*0*=...;
@@ -216,7 +236,8 @@ filename* that reads as the filename itself is kept."
    disposition: RFC 7578 4.2 has no continuations there, and python-multipart
    does not join them, so a name*0 / filename*0 must not override the plain
    name or filename the server reads. Signals MIME-PARSE-ERROR."
-  (let* ((string (string-trim '(#\Space #\Tab #\Return #\Newline) source))
+  (let* ((raw-p (%raw-value-p source))
+         (string (string-trim '(#\Space #\Tab #\Return #\Newline) (header-text source)))
          (i 0)
          type parameters)
     (when (zerop (length string))
@@ -246,14 +267,16 @@ filename* that reads as the filename itself is kept."
     (setf parameters (nreverse parameters))
     (make-instance 'content-disposition
                    :type type
-                   :parameters (if (string= type "form-data")
-                                   (let ((problem (%form-data-name-problem parameters)))
-                                     (when problem
-                                       (error 'mime-parse-error
-                                              :message (format nil "form-data Content-Disposition with ~A"
-                                                               problem)))
-                                     parameters)
-                                   (%join-continuations parameters)))))
+                   :parameters (%raw-parameters
+                                (if (string= type "form-data")
+                                    (let ((problem (%form-data-name-problem parameters)))
+                                      (when problem
+                                        (error 'mime-parse-error
+                                               :message (format nil "form-data Content-Disposition with ~A"
+                                                                problem)))
+                                      parameters)
+                                    (%join-continuations parameters raw-p))
+                                raw-p))))
 
 (defun %attr-char-p (char)
   "RFC 8187 attr-char: ALPHA / DIGIT / ! # $ & + - . ^ _ ` | ~"
@@ -361,9 +384,11 @@ plain, and a non-ASCII one, or one longer than +CONTINUATION-LENGTH+ that
 no fold could shorten, as NAME*=UTF-8''... in its place (RFC 2231),
 continued NAME*0*=...; NAME*1*=... when long; none when PARAMETERS hold a
 NAME* already, which readers prefer. Raw octets of an unknown charset (a
-relayed field, see %MARK-RAW) have no UTF-8 reading: they stay plain, as
+relayed field, a RAW-HEADER-TEXT) have no UTF-8 reading: they stay plain, as
 quoted NAME*0=\"...\"; NAME*1=\"...\" continuations when long."
-  (let ((text (if (%ext-parameter-p name) value (%parameter-text value))))
+  (let* ((raw (%raw-value-p value))
+         (text (if (%ext-parameter-p name) (header-text value) (%parameter-text value)))
+         (value (header-text value)))
     (cond
       ((%continuation-name name)
        ;; A segment kept as it came (a set with a gap): written as it is, never
@@ -382,7 +407,7 @@ quoted NAME*0=\"...\"; NAME*1=\"...\" continuations when long."
            ;; Quoted the browser way, as PARSE-CONTENT-DISPOSITION reads it back.
            (format o "; ~A=\"~A\"" name (%form-data-escape text))
            (format o "; ~A=~A" name (%quote-parameter-value text))))
-      ((%raw-value-p value)
+      (raw
        (if (<= (length text) +continuation-length+)
            (format o "; ~A=~A" name (%quote-parameter-value text))
            (loop for start from 0 below (length text) by +continuation-length+
@@ -401,9 +426,36 @@ quoted NAME*0=\"...\"; NAME*1=\"...\" continuations when long."
        (%check-header-text value)
        (%write-ext-parameter o (concatenate 'string name "*") value type)))))
 
+(defun %write-parameters (o type parameters plain-names)
+  "Write PARAMETERS of a Content-Disposition or Content-Type of TYPE, each
+\"; NAME=VALUE\" (%WRITE-DISPOSITION-PARAMETER). A name given again is
+skipped: only its first value goes out, so every reader sees the one value
+DISPOSITION-PARAMETER and MEDIA-TYPE-PARAMETER return (a repeated non-ASCII
+filename used to go out as two filename*). In form-data no NAME* or
+continuation parameter is written. PLAIN-NAMES are always written as one
+plain value, never as NAME* or continued."
+  (let ((form-data (string= type "form-data"))
+        (seen '()))
+    (dolist (p parameters)
+      (let ((name (car p)))
+        (cond
+          ((member name seen :test #'string=))
+          ((and form-data (or (%ext-parameter-p name) (%continuation-name name)))
+           (push name seen))
+          ((member name plain-names :test #'string=)
+           (push name seen)
+           (format o "; ~A=~A" name (%quote-parameter-value (%parameter-text (cdr p)))))
+          (t
+           (push name seen)
+           (%write-disposition-parameter o name (cdr p) type parameters)))))))
+
 (defun format-content-disposition (disposition)
   "Serialize DISPOSITION (RFC 6266). Parameter values are quoted as needed;
-   a value with CR, LF or another control character signals MIME-ENCODE-ERROR.
+   a value with CR, LF or another control character signals
+   MIME-ENCODE-ERROR (a MIME-HEADER-ERROR). A parameter name given more than
+   once is written once, its first value, as DISPOSITION-PARAMETER and
+   Python's email read it (RFC 6266 4.1 makes repeats invalid; Python's
+   policy.default drops them too).
    Parameters named NAME* are written as RFC 8187 ext-values, and a long
    ext-value goes out as RFC 2231 continuations (NAME*0*=...; NAME*1*=...).
    Outside form-data a non-ASCII or long plain value goes out as such a
@@ -415,15 +467,10 @@ quoted NAME*0=\"...\"; NAME*1=\"...\" continuations when long."
    quoted the browser way, as FORMAT-FORM-DATA-DISPOSITION does: \" CR LF
    become %22 %0D %0A and a backslash stays literal."
   (check-type disposition content-disposition)
-  (let* ((params (content-disposition-parameters disposition))
-         (type (content-disposition-type disposition))
-         (form-data (string= type "form-data")))
+  (let ((type (content-disposition-type disposition)))
     (with-output-to-string (o)
       (write-string type o)
-      (dolist (p params)
-        (unless (and form-data
-                     (or (%ext-parameter-p (car p)) (%continuation-name (car p))))
-          (%write-disposition-parameter o (car p) (cdr p) type params))))))
+      (%write-parameters o type (content-disposition-parameters disposition) '()))))
 
 (defun %form-data-escape (string)
   "RFC 7578 section 2 / WHATWG multipart/form-data: percent-encode \" CR LF in
@@ -457,8 +504,10 @@ quoted NAME*0=\"...\"; NAME*1=\"...\" continuations when long."
       (format o "; filename=\"~A\"" (%form-data-escape filename)))))
 
 (defun disposition-parameter (disposition name)
-  (cdr (assoc (string-downcase name) (content-disposition-parameters disposition)
-              :test #'string=)))
+  "The value of DISPOSITION's parameter NAME as a string (see HEADER-TEXT), or NIL."
+  (header-text
+   (cdr (assoc (string-downcase name) (content-disposition-parameters disposition)
+               :test #'string=))))
 
 (defun disposition-name (disposition)
   (disposition-parameter disposition "name"))
