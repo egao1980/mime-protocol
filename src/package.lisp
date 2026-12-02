@@ -80,6 +80,11 @@
            #:canonical-header-name
            #:mime-boundary-error
            #:mime-boundary-error-boundary
-           #:copy-headers))
+           #:copy-headers
+           #:raw-header-text
+           #:raw-header-text-p
+           #:raw-header-text-octets
+           #:make-raw-header-text
+           #:header-text))
 
 (in-package #:mime-protocol)

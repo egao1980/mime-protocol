@@ -3,9 +3,10 @@
 (defclass mime-entity ()
   ((headers :initarg :headers :accessor mime-headers :initform nil
             :documentation "Alist of (lowercase-name . value), in order. A
-parsed value whose octets were not UTF-8 holds one character per octet and
-goes back out as those octets (see %MARK-RAW); that state goes with the
-value, so moving the cell to another entity keeps it.")
+value is a string, or a RAW-HEADER-TEXT for a parsed field whose octets were
+not UTF-8, which goes back out as those octets; the state is the value's
+type, so copying or moving the cell keeps it. HEADER-VALUE gives a string
+either way.")
    (content-type :initarg :content-type :accessor mime-content-type :initform nil)
    (content-disposition :initarg :content-disposition :accessor mime-content-disposition
                         :initform nil)
@@ -26,13 +27,18 @@ value, so moving the cell to another entity keeps it.")
          (and ct (string= (media-type-type ct) "multipart")))))
 
 (defun header-value (entity name)
-  "The value of ENTITY's header field NAME (case-insensitive), or NIL."
-  (cdr (assoc (string-downcase name) (mime-headers entity) :test #'string-equal)))
+  "The value of ENTITY's header field NAME (case-insensitive) as a string,
+or NIL. A raw field (a RAW-HEADER-TEXT, parsed and not UTF-8) gives its
+ISO-8859-1 reading as a fresh string: editing it never changes the field,
+and setting it back (SET-HEADER) makes new text, written as UTF-8."
+  (header-text (cdr (assoc (string-downcase name) (mime-headers entity) :test #'string-equal))))
 
 (defun %char-description (char)
   (let ((code (char-code char)))
     (format nil "U+~4,'0X~@[ (~A)~]" code
-            (case code (0 "NUL") (9 "HTAB") (10 "LF") (13 "CR") (32 "space") (58 "colon")))))
+            (case code
+              (0 "NUL") (9 "HTAB") (10 "LF") (11 "VT") (12 "FF") (13 "CR") (32 "space")
+              (58 "colon") (127 "DEL")))))
 
 (defun %ftext-p (char)
   "RFC 5322 3.6.8 ftext: printable US-ASCII except colon."
@@ -56,17 +62,21 @@ before it in an RFC 5322 reader."
                 (%char-description bad)))))))
 
 (defun %header-control-p (char)
-  "Is CHAR a C0 control other than HTAB? RFC 5322 allows none in a field
-body (VCHAR / WSP), and readers end the line at more than CR and LF:
-Python's email splits header text with str.splitlines, which breaks at VT,
-FF, FS, GS and RS too, so each one could forge a further field downstream."
+  "Is CHAR a C0 control other than HTAB, or DEL? RFC 5322 allows none in a
+field body (VCHAR / WSP; obs-utext only), and readers end the line at more
+than CR and LF: Python's email splits header text with str.splitlines, which
+breaks at VT, FF, FS, GS and RS too, so each one could forge a further field
+downstream. Parameters (%CHECK-HEADER-TEXT) refuse the same set."
   (let ((code (char-code char)))
-    (and (< code 32) (/= code 9))))
+    (or (and (< code 32) (/= code 9)) (= code 127))))
 
 (defun %forbidden-char-problem (value &optional (forbidden-p #'%header-control-p))
-  (if (not (stringp value))
+  "Why VALUE (a string, or a RAW-HEADER-TEXT, checked as its text) holds a
+character FORBIDDEN-P refuses, or NIL."
+  (if (not (typep value '(or string raw-header-text)))
       (format nil "value ~S is not a string" value)
-      (let ((i (position-if forbidden-p value)))
+      (let* ((value (header-text value))
+             (i (position-if forbidden-p value)))
         (when i
           (let ((char (char value i)))
             (format nil "the value holds ~A at ~D; ~A"
@@ -290,10 +300,14 @@ a line of BODY as a delimiter is used, else the UTF-8 one."
 
 (defun %delimiter-end-p (body i)
   "Does a dash-boundary that ends before I really end there? It must be
-followed by \"--\", transport padding, a line break or the end of BODY, so
-that \"--b\" is not found inside \"--b2\"."
+followed by \"--\" (a close delimiter), transport padding, a line break or
+the end of BODY, so that \"--b\" is not found inside \"--b2\" or \"--b-x\"
+(Python's email takes neither as a delimiter)."
   (or (>= i (length body))
-      (member (aref body i) '(45 32 9 13 10))))
+      (member (aref body i) '(32 9 13 10))
+      (and (= (aref body i) 45)
+           (< (1+ i) (length body))
+           (= (aref body (1+ i)) 45))))
 
 (defun %next-delimiter (body dash start)
   "Find the delimiter that ends the part starting at START. DASH is the
@@ -358,32 +372,22 @@ as a last resort. → (values part-end dash-start) or NIL."
             (push (subseq body content-start part-end) parts)
             (setf i next-dash)))))))
 
-(defun %mark-raw-parameters (field parameters)
-  "When header FIELD is raw, record each non-ASCII value of PARAMETERS,
-parsed out of it, raw too: PRINT-MIME rebuilds Content-Type and
-Content-Disposition from them and must write those octets back as they
-came. → PARAMETERS."
-  (when (%raw-value-p field)
-    (dolist (p parameters)
-      (when (and (stringp (cdr p)) (notevery (lambda (c) (< (char-code c) 128)) (cdr p)))
-        (%mark-raw (cdr p)))))
-  parameters)
-
 (defun %apply-headers (entity)
-  (let ((ct (header-value entity "content-type"))
-        (cd (header-value entity "content-disposition"))
-        (te (header-value entity "content-transfer-encoding")))
-    (when ct
-      (let ((media-type (parse-media-type ct)))
-        (%mark-raw-parameters ct (media-type-parameters media-type))
-        (setf (mime-content-type entity) media-type)))
-    (when cd
-      (let ((disposition (parse-content-disposition cd)))
-        (%mark-raw-parameters cd (content-disposition-parameters disposition))
-        (setf (mime-content-disposition entity) disposition)))
-    (when te
-      (setf (mime-transfer-encoding entity) (normalize-transfer-encoding te)))
-    entity))
+  "Read ENTITY's Content-Type, Content-Disposition and
+Content-Transfer-Encoding fields into its objects. A raw field (a
+RAW-HEADER-TEXT) gives raw parameter values."
+  (flet ((field (name)
+           (cdr (assoc name (mime-headers entity) :test #'string-equal))))
+    (let ((ct (field "content-type"))
+          (cd (field "content-disposition"))
+          (te (header-value entity "content-transfer-encoding")))
+      (when ct
+        (setf (mime-content-type entity) (parse-media-type ct)))
+      (when cd
+        (setf (mime-content-disposition entity) (parse-content-disposition cd)))
+      (when te
+        (setf (mime-transfer-encoding entity) (normalize-transfer-encoding te)))
+      entity)))
 
 (defun parse-mime (source &key (decode t))
   "Parse SOURCE (octets, PRINT-MIME's string, or a binary stream) as a MIME
@@ -457,29 +461,62 @@ capitalized, acronyms in capitals. \"mime-version\" → \"MIME-Version\",
   (write-char #\Return stream)
   (write-char #\Newline stream))
 
-(defun %ensure-content-type-header (entity)
-  "Write ENTITY's Content-Type, Content-Disposition and
-Content-Transfer-Encoding fields from its objects. One whose parameters
-hold a raw value (parsed, not UTF-8) is formatted as octets and recorded
-raw, so PRINT-MIME writes those octets back as they came; it is stored
-directly, not through SET-HEADER."
-  (flet ((formatted (format object parameters)
-           (if (some (lambda (p) (%raw-value-p (cdr p))) parameters)
-               (%mark-raw (let ((*octet-parameters* t)) (funcall format object)))
-               (funcall format object))))
-    (let ((ct (mime-content-type entity))
-          (cd (mime-content-disposition entity)))
-      (when ct
-        (%put-header entity "content-type"
-                     (formatted #'format-media-type ct (media-type-parameters ct))))
-      (when cd
-        (%put-header entity "content-disposition"
-                     (formatted #'format-content-disposition cd
-                                (content-disposition-parameters cd))))))
-  (when (and (mime-transfer-encoding entity)
-             (not (eq (mime-transfer-encoding entity) :7bit)))
-    (set-header entity "content-transfer-encoding"
-                (string-downcase (symbol-name (mime-transfer-encoding entity))))))
+(defun %formatted-field (name object)
+  "Header field NAME's value from OBJECT, a MEDIA-TYPE or
+CONTENT-DISPOSITION. One whose parameters hold a raw value is formatted as
+octets and given as RAW-HEADER-TEXT, so PRINT-MIME writes those octets back
+as they came. A parameter the formatter refuses (a control character, ...)
+signals MIME-HEADER-ERROR for NAME, as any other field does; restart
+USE-VALUE takes another object or a string to parse into one."
+  (loop
+    (let* ((media-type-p (media-type-p object))
+           (format (if media-type-p #'format-media-type #'format-content-disposition))
+           (parameters (if media-type-p
+                           (media-type-parameters object)
+                           (content-disposition-parameters object)))
+           (problem nil)
+           (text nil))
+      (handler-case
+          (setf text (if (some (lambda (p) (%raw-value-p (cdr p))) parameters)
+                         (%mark-raw (let ((*octet-parameters* t)) (funcall format object)))
+                         (funcall format object)))
+        (mime-encode-error (c) (setf problem c)))
+      (unless problem
+        (return text))
+      (restart-case (error 'mime-header-error
+                           :name name :value object
+                           :message (mime-error-message problem))
+        (use-value (new-value)
+          :report "Use another value for the field."
+          :interactive %read-header-text
+          (setf object (if (stringp new-value)
+                           (if media-type-p
+                               (parse-media-type new-value)
+                               (parse-content-disposition new-value))
+                           new-value)))))))
+
+(defun %printed-headers (entity)
+  "ENTITY's header fields as PRINT-MIME writes them: Content-Type,
+Content-Disposition and Content-Transfer-Encoding rebuilt from its objects,
+each in place of the first field of its name or appended. ENTITY's own
+header list is left as it is (0.3.7, #25: printing used to write the
+rebuilt fields back into it). → alist."
+  (let ((headers (copy-alist (mime-headers entity))))
+    (flet ((put (key value)
+             (let ((cell (assoc key headers :test #'string-equal)))
+               (if cell
+                   (setf (cdr cell) value)
+                   (setf headers (append headers (list (cons key value))))))))
+      (let ((ct (mime-content-type entity))
+            (cd (mime-content-disposition entity))
+            (te (mime-transfer-encoding entity)))
+        (when ct
+          (put "content-type" (%formatted-field "content-type" ct)))
+        (when cd
+          (put "content-disposition" (%formatted-field "content-disposition" cd)))
+        (when (and te (not (eq te :7bit)))
+          (put "content-transfer-encoding" (string-downcase (symbol-name te))))))
+    headers))
 
 (defun %octet-string (string)
   "STRING the way PRINT-MIME writes header text: one character per UTF-8
@@ -593,6 +630,15 @@ a parser would end a part there? A line starts after LF or CR, or at 0."
                        (append (media-type-parameters media-type)
                                (list (cons "boundary" boundary))))))
 
+(defun %boundary-wire (media-type)
+  "MEDIA-TYPE's boundary as its delimiter lines carry it, one character per
+octet: a raw boundary (parsed, not UTF-8) as its octets, as the Content-Type
+field carries it, any other as UTF-8."
+  (let ((boundary (cdr (assoc "boundary" (media-type-parameters media-type) :test #'string=))))
+    (if (%raw-value-p boundary)
+        (%raw-text boundary)
+        (%octet-string boundary))))
+
 (defun %printed-parts (entity max-line-length)
   "The parts of multipart ENTITY, printed. Neither its preamble nor a part
 may hold a delimiter line of its boundary: the part would end there and the
@@ -606,15 +652,15 @@ MIME-BOUNDARY-ERROR; restart USE-VALUE takes another boundary. → strings."
       (let* ((printed (mapcar (lambda (part)
                                 (print-mime part :max-line-length max-line-length))
                               (mime-parts entity)))
-             (dash (%octet-string boundary))
+             (dash (%boundary-wire (mime-content-type entity)))
              (clash (cond
-                     ((and (mime-preamble entity)
-                           (%delimiter-line-p (%octet-text (mime-preamble entity)) dash))
-                      "the preamble")
-                     (t
-                      (let ((i (position-if (lambda (text) (%delimiter-line-p text dash))
-                                            printed)))
-                        (and i (format nil "part ~D" i)))))))
+                      ((and (mime-preamble entity)
+                            (%delimiter-line-p (%octet-text (mime-preamble entity)) dash))
+                       "the preamble")
+                      (t
+                       (let ((i (position-if (lambda (text) (%delimiter-line-p text dash))
+                                             printed)))
+                         (and i (format nil "part ~D" i)))))))
         (unless clash
           (return printed))
         (restart-case
@@ -635,66 +681,78 @@ The text is octets, one character per octet (ISO-8859-1): body octets as
 they are and header text as UTF-8 (RFC 6532), so the string is written to
 the wire through ISO-8859-1 (or use PRINT-MIME-OCTETS) and PARSE-MIME reads
 it back whatever the header text. A parsed field whose octets were not
-UTF-8 is written back as those octets, so a relay keeps it.
+UTF-8 (a RAW-HEADER-TEXT) is written back as those octets, so a relay keeps
+it. ENTITY's header list is not changed: Content-Type, Content-Disposition
+and Content-Transfer-Encoding are rebuilt from its objects for the output
+only.
 
 Header names are printed with CANONICAL-HEADER-NAME (the model keeps them
 lowercase). A header line longer than MAX-LINE-LENGTH octets is folded
 before a space (RFC 5322 2.2.3); the default 998 is RFC 5322 2.1.1's limit,
-mail passes 78, and NIL never folds (HTTP has no line limit). A field that
-would forge others or break the header block, a value holding CR or LF, a
-name that is not ftext, or a line that stays over 998 for want of a space,
-signals MIME-HEADER-ERROR (restart USE-VALUE). A multipart whose preamble or
-part holds its own delimiter line signals MIME-BOUNDARY-ERROR (restart
-USE-VALUE takes another boundary). Everything, the body's encoding
-included, is checked before anything is written to STREAM."
+mail passes 78, and NIL never folds (HTTP has no line limit). A form-data
+Content-Disposition (RFC 7578, HTTP) is never folded or refused for length:
+it has no continuations, and servers do not unfold it. A field that would
+forge others or break the header block, a value holding CR or LF, a name
+that is not ftext, a parameter the formatter refuses, or a line that stays
+over 998 for want of a space, signals MIME-HEADER-ERROR (restart
+USE-VALUE). A multipart whose preamble or part holds its own delimiter line
+signals MIME-BOUNDARY-ERROR (restart USE-VALUE takes another boundary).
+Everything, the body's encoding included, is checked before anything is
+written to STREAM."
   (check-type entity mime-entity)
   (check-type max-line-length (or null (integer 1)))
-  (let ((parts (when (multipart-p entity)
-                 (%printed-parts entity max-line-length))))
-    (%ensure-content-type-header entity)
-    (let ((lines (loop for (name . value) in (mime-headers entity)
-                       append (%header-field-lines
-                               name value max-line-length
-                               (%raw-value-p value))))
-          (body (unless (multipart-p entity)
-                  (let ((wired (encode-content (or (mime-content entity) #())
-                                               (mime-transfer-encoding entity))))
-                    (if (stringp wired) wired (%octets-to-ascii wired))))))
-      (flet ((emit (out)
-               (dolist (line lines)
-                 (write-string line out)
-                 (%write-crlf out))
-               (%write-crlf out)
-               (if (multipart-p entity)
-                   (let ((boundary (%octet-string (media-type-boundary (mime-content-type entity)))))
-                     (when (mime-preamble entity)
-                       (write-string (%octet-text (mime-preamble entity)) out)
-                       (%write-crlf out))
-                     (dolist (part parts)
-                       (write-string "--" out)
-                       (write-string boundary out)
-                       (%write-crlf out)
-                       (write-string part out)
-                       (%write-crlf out))
+  (let* ((parts (when (multipart-p entity)
+                  (%printed-parts entity max-line-length)))
+         (form-data (let ((cd (mime-content-disposition entity)))
+                      (and cd (string= "form-data" (content-disposition-type cd)))))
+         (lines (loop for (name . value) in (%printed-headers entity)
+                      append (%header-field-lines
+                              name (header-text value)
+                              (if (and form-data (string-equal name "content-disposition"))
+                                  nil
+                                  max-line-length)
+                              (%raw-value-p value))))
+         (body (unless (multipart-p entity)
+                 (let ((wired (encode-content (or (mime-content entity) #())
+                                              (mime-transfer-encoding entity))))
+                   (if (stringp wired) wired (%octets-to-ascii wired))))))
+    (flet ((emit (out)
+             (dolist (line lines)
+               (write-string line out)
+               (%write-crlf out))
+             (%write-crlf out)
+             (if (multipart-p entity)
+                 (let ((boundary (%boundary-wire (mime-content-type entity))))
+                   (when (mime-preamble entity)
+                     (write-string (%octet-text (mime-preamble entity)) out)
+                     (%write-crlf out))
+                   (dolist (part parts)
                      (write-string "--" out)
                      (write-string boundary out)
-                     (write-string "--" out)
                      (%write-crlf out)
-                     (when (mime-epilogue entity)
-                       (write-string (%octet-text (mime-epilogue entity)) out)))
-                   (write-string body out))))
-        (if stream
-            (progn (emit stream) (values))
-            (with-output-to-string (o)
-              (emit o)))))))
+                     (write-string part out)
+                     (%write-crlf out))
+                   (write-string "--" out)
+                   (write-string boundary out)
+                   (write-string "--" out)
+                   (%write-crlf out)
+                   (when (mime-epilogue entity)
+                     (write-string (%octet-text (mime-epilogue entity)) out)))
+                 (write-string body out))))
+      (if stream
+          (progn (emit stream) (values))
+          (with-output-to-string (o)
+            (emit o))))))
 
 (defun print-mime-octets (entity &key (max-line-length 998))
   "PRINT-MIME's text of ENTITY as the octets that go on the wire."
   (%ascii-to-octets (print-mime entity :max-line-length max-line-length)))
 
 (defun make-text-entity (text &key (subtype "plain") (charset "utf-8")
-                              disposition-type name filename)
-  "A text/SUBTYPE entity of TEXT, encoded in CHARSET (UTF-8 when NIL), 8bit.
+                                disposition-type name filename)
+  "A text/SUBTYPE entity of TEXT, encoded in CHARSET (UTF-8 when NIL), 8bit,
+or base64 when the octets are not 8bit text: a UTF-16 or UTF-32 charset
+(its octets hold NUL and stray CR / LF octets), or any NUL (RFC 2045 2.8).
 A CHARSET encoding-protocol does not know, or TEXT it cannot encode,
 signals MIME-ENCODE-ERROR: the label would not match the octets."
   (let* ((encoding (if charset
@@ -707,12 +765,16 @@ signals MIME-ENCODE-ERROR: the label would not match the octets."
                      (error 'mime-encode-error
                             :message (format nil "cannot encode the text in charset ~S: ~A"
                                              charset c)))))
+         (wide (let ((name (symbol-name encoding)))
+                 (or (search "UTF-16" name) (search "UTF-32" name)
+                     (search "UCS-2" name) (search "UCS-4" name)
+                     (find 0 octets))))
          (entity (make-instance 'mime-entity
                                 :content-type (make-media-type "text" subtype
                                                                (when charset
                                                                  (list (cons "charset" charset))))
                                 :content octets
-                                :transfer-encoding :8bit)))
+                                :transfer-encoding (if wide :base64 :8bit))))
     (when (or disposition-type name filename)
       (setf (mime-content-disposition entity)
             (make-content-disposition (or disposition-type "inline")
