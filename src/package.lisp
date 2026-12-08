@@ -54,6 +54,8 @@
            #:set-header
            #:parse-headers
            #:parse-mime
+           #:parse-mime-body
+           #:effective-content-type
            #:print-mime
            #:print-mime-octets
            #:make-text-entity
