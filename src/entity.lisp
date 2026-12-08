@@ -847,13 +847,21 @@ signals MIME-ENCODE-ERROR: the label would not match the octets."
                                               (when filename (list (cons "filename" filename)))))))
     entity))
 
+(defun %random-boundary ()
+  "\"----cl-stack-\" and 32 hex digits, 128 random bits. With a secrets-protocol
+backend loaded (crypto-backend-ironclad: the OS CSPRNG) they come from it;
+without one, from a fresh (MAKE-RANDOM-STATE T) per boundary, which SBCL
+seeds from /dev/urandom or CryptGenRandom (#6)."
+  (concatenate 'string "----cl-stack-"
+               (if secrets-protocol:*secrets-backend*
+                   (secrets-protocol:token-hex 16)
+                   (format nil "~(~32,'0x~)" (random (ash 1 128) (make-random-state t))))))
+
 (defun make-multipart-entity (parts &key (subtype "mixed") boundary)
-  "A multipart/SUBTYPE entity of PARTS. BOUNDARY defaults to 96 random bits
-from the OS, so no part content can know it in advance (PRINT-MIME also
-refuses a part that holds its delimiter line)."
-  (let ((boundary (or boundary
-                      (format nil "----cl-stack-~(~36R~)"
-                              (random (expt 2 96) (make-random-state t))))))
+  "A multipart/SUBTYPE entity of PARTS. BOUNDARY defaults to %RANDOM-BOUNDARY,
+so no part content can know it in advance (PRINT-MIME also refuses a part
+that holds its delimiter line)."
+  (let ((boundary (or boundary (%random-boundary))))
     (make-instance 'mime-entity
                    :content-type (make-media-type "multipart" subtype
                                                   (list (cons "boundary" boundary)))

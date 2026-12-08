@@ -4,7 +4,7 @@ CLOS **MIME** media-type, Content-Disposition, Content-Transfer-Encoding, and mu
 
 Not HTTP `Content-Encoding` (gzip/br/zstd) — that stays on `http-protocol`.
 
-OCI **0.4.0** — `ghcr.io/egao1980/cl-systems/mime-protocol:0.4.0`
+OCI **0.4.1** — `ghcr.io/egao1980/cl-systems/mime-protocol:0.4.1`
 
 ```lisp
 (asdf:load-system "mime-protocol")   ; nick stack-mime; registers :mime / :multipart
@@ -47,6 +47,8 @@ Headers are stored lowercase (`header-value` and `set-header` are case-insensiti
 `print-mime` returns octets, one character per octet: body octets as they are and header text as UTF-8. Write the string to the wire through ISO-8859-1, or call `print-mime-octets`; `parse-mime` reads either back, whatever the header text (#16). The http-protocol `:mime` / `:multipart` data serializers hand http-protocol those octets. A parsed field whose octets were not UTF-8 (a raw windows-1251 Subject) reads as ISO-8859-1 and is printed back as the same octets, so a parse → print relay keeps it; once `set-header` replaces it, it is UTF-8. That raw state belongs to each field's value, not to its name: two fields of one name keep their own octets, and a raw `name=` / `filename=` in Content-Type or Content-Disposition is written back as its octets (no `filename*` is made up for it; a long one goes out as quoted `filename*0="…"` continuations of those octets). `copy-headers` (`from to &key test remove`) copies or moves fields to another entity with their values, so the octets go along (mail-protocol's `add-attachment` on a parsed message). `parse-mime` of a string with a character above U+00FF signals `mime-parse-error`. Header names are looked up case-insensitively.
 
 Since 0.3.7 (#25) that raw state is a type: such a field (and each non-ASCII parameter value parsed out of it) is stored as a `raw-header-text` holding its octets (`raw-header-text-octets`, `make-raw-header-text`), not as a marked string. Copying the header list, moving a field, or printing it readably and reading it back keeps the octets; `header-value` and `header-text` give its ISO-8859-1 reading as a fresh string, so editing that string never changes the field, and setting it back with `set-header` is new text, written as UTF-8. `media-type-parameter` and `disposition-parameter` give strings too. A mixed continuation set from a raw field (`filename*0*=UTF-8''%41; filename*1="<E9>.txt"`) keeps the raw octet as `%E9` (Python reads the same octets). `print-mime` no longer writes the rebuilt Content-Type / Content-Disposition / Content-Transfer-Encoding back into the entity's header list.
+
+A default multipart boundary (0.4.1, #6) is `----cl-stack-` and 32 hex digits from `secrets-protocol` when a backend is loaded (`crypto-backend-ironclad`), else from a fresh OS-seeded `(make-random-state t)` per boundary. `parse-content-disposition` accepts whitespace around `=` (RFC 6266 §5: `FILENAME= "x"`).
 
 ## Header fields
 

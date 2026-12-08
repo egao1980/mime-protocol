@@ -1,9 +1,10 @@
 (defsystem "mime-protocol"
-  :version "0.4.0"
+  :version "0.4.1"
   :description "CLOS MIME media-type, disposition, CTE, and multipart for cl-stack (RFC 2045/2046/2047/6266)"
   :author "egao1980"
   :license "MIT"
-  :depends-on ((:version "serdes-protocol" "0.2.2") (:version "encoding-protocol" "0.6.0"))
+  :depends-on ((:version "serdes-protocol" "0.2.2") (:version "encoding-protocol" "0.6.0")
+               (:version "secrets-protocol" "0.1.3"))
   :serial t
   :pathname "src"
   :components ((:file "package")
@@ -39,7 +40,8 @@
                (:file "charset-names-test")
                (:file "form-data-ext-test")
                (:file "release-037-test")
-               (:file "release-040-test"))
+               (:file "release-040-test")
+               (:file "release-041-test"))
   :perform (test-op (o c)
                     (unless (symbol-call :rove :run c)
                       (error "tests failed for ~A" (component-name c)))))
