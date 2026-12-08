@@ -280,10 +280,11 @@ value parsed out of it is a RAW-HEADER-TEXT too). Quoted parameter values
       (when (>= i (length string))
         (return))
       (multiple-value-bind (name next) (%read-token string i)
-        (setf i next)
+        ;; RFC 6266 section 5: OWS may surround "=" (FILENAME= "x").
+        (setf i (%skip-ows string next))
         (unless (and (< i (length string)) (char= (char string i) #\=))
           (error 'mime-parse-error :message (format nil "parameter ~A missing '='" name)))
-        (incf i)
+        (setf i (%skip-ows string (1+ i)))
         (multiple-value-bind (value next)
             (if (%form-data-name-parameter-p type name)
                 (%read-form-data-value string i)
