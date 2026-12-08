@@ -75,6 +75,27 @@ charset signals MIME-PARSE-ERROR."
                  :message (format nil "unsupported RFC 5987 charset ~S" charset)))
         (%decode-rfc5987-value encoded (if (eq encoding :ascii) :utf-8 encoding))))))
 
+(defun %checked-ext-values (parameters)
+  "PARAMETERS with each NAME* ext-value (filename*, ...; not a continuation
+segment) decoded once, so a bad one signals MIME-PARSE-ERROR when the field
+is parsed (form-data, #11), not later in DISPOSITION-FILENAME. Restarts: CONTINUE drops the parameter (a plain NAME,
+if any, is then what readers get); USE-VALUE takes a string to keep in its
+place."
+  (loop for parameter in parameters
+        for (name . value) = parameter
+        append (if (and (%ext-parameter-p name) (not (%continuation-name name)))
+                   (restart-case
+                       (progn (%parse-rfc5987 (header-text value))
+                              (list parameter))
+                     (continue ()
+                       :report (lambda (s) (format s "Drop the ~A parameter." name))
+                       '())
+                     (use-value (new)
+                       :report (lambda (s) (format s "Use another value for ~A." name))
+                       :interactive %read-header-text
+                       (list (cons name new))))
+                   (list parameter))))
+
 (defparameter +form-data-escapes+
   '(("%22" . #\") ("%0D" . #\Return) ("%0A" . #\Newline))
   "The escapes a browser writes in a form-data name or filename, and the
@@ -235,7 +256,12 @@ value parsed out of it is a RAW-HEADER-TEXT too). Quoted parameter values
    filename*1*=...) are joined into one parameter, except in a form-data
    disposition: RFC 7578 4.2 has no continuations there, and python-multipart
    does not join them, so a name*0 / filename*0 must not override the plain
-   name or filename the server reads. Signals MIME-PARSE-ERROR."
+   name or filename the server reads. In form-data a filename* is decoded
+   here (0.4.0, #11), so a bad charset or octets signal MIME-PARSE-ERROR at
+   parse time, with restarts CONTINUE (drop it) and USE-VALUE (another
+   value). Elsewhere (mail) an ext-value is kept as it came, so a relayed
+   message still parses, and DISPOSITION-FILENAME decodes it. Signals
+   MIME-PARSE-ERROR."
   (let* ((raw-p (%raw-value-p source))
          (string (string-trim '(#\Space #\Tab #\Return #\Newline) (header-text source)))
          (i 0)
@@ -269,7 +295,8 @@ value parsed out of it is a RAW-HEADER-TEXT too). Quoted parameter values
                    :type type
                    :parameters (%raw-parameters
                                 (if (string= type "form-data")
-                                    (let ((problem (%form-data-name-problem parameters)))
+                                    (let* ((parameters (%checked-ext-values parameters))
+                                           (problem (%form-data-name-problem parameters)))
                                       (when problem
                                         (error 'mime-parse-error
                                                :message (format nil "form-data Content-Disposition with ~A"
@@ -513,8 +540,19 @@ plain value, never as NAME* or continued."
   (disposition-parameter disposition "name"))
 
 (defun disposition-filename (disposition)
-  "Prefer filename* (RFC 5987) over filename."
-  (let ((star (disposition-parameter disposition "filename*")))
+  "Prefer filename* (RFC 5987) over filename. A filename* that does not
+decode (unknown charset, octets not text in it) signals MIME-PARSE-ERROR,
+with restarts CONTINUE (use the plain filename, or NIL) and USE-VALUE
+(another filename)."
+  (let ((star (disposition-parameter disposition "filename*"))
+        (plain (disposition-parameter disposition "filename")))
     (if star
-        (%parse-rfc5987 star)
-        (disposition-parameter disposition "filename"))))
+        (restart-case (%parse-rfc5987 star)
+          (continue ()
+            :report "Use the plain filename parameter."
+            plain)
+          (use-value (filename)
+            :report "Use another filename."
+            :interactive %read-header-text
+            filename))
+        plain)))

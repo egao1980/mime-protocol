@@ -1,5 +1,5 @@
 (defsystem "mime-protocol"
-  :version "0.3.7"
+  :version "0.4.0"
   :description "CLOS MIME media-type, disposition, CTE, and multipart for cl-stack (RFC 2045/2046/2047/6266)"
   :author "egao1980"
   :license "MIT"
@@ -38,7 +38,8 @@
                (:file "release-034-test")
                (:file "charset-names-test")
                (:file "form-data-ext-test")
-               (:file "release-037-test"))
+               (:file "release-037-test")
+               (:file "release-040-test"))
   :perform (test-op (o c)
                     (unless (symbol-call :rove :run c)
                       (error "tests failed for ~A" (component-name c)))))

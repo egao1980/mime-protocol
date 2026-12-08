@@ -15,7 +15,12 @@ either way.")
    (content :initarg :content :accessor mime-content :initform nil)
    (parts :initarg :parts :accessor mime-parts :initform nil)
    (preamble :initarg :preamble :accessor mime-preamble :initform nil)
-   (epilogue :initarg :epilogue :accessor mime-epilogue :initform nil))
+   (epilogue :initarg :epilogue :accessor mime-epilogue :initform nil)
+   (default-content-type :initarg :default-content-type :initform nil
+                         :reader %default-content-type
+                         :documentation "The type a part without Content-Type has
+in its parent: NIL for text/plain; charset=us-ascii (RFC 2045 5.2), or
+message/rfc822 inside multipart/digest (RFC 2046 5.1.5). Set by the parser."))
   (:documentation "One MIME entity: headers + decoded body or multipart parts."))
 
 (defun mime-entity-p (object)
@@ -25,6 +30,17 @@ either way.")
   (and (mime-entity-p entity)
        (let ((ct (mime-content-type entity)))
          (and ct (string= (media-type-type ct) "multipart")))))
+
+(defun effective-content-type (entity)
+  "ENTITY's media type: its Content-Type, or the RFC default when it has
+none: message/rfc822 for a part of a multipart/digest (RFC 2046 5.1.5),
+else text/plain; charset=us-ascii (RFC 2045 5.2), as Python's
+get_content_type() reads it. MIME-CONTENT-TYPE stays NIL for such an entity,
+so PRINT-MIME does not add a field the source did not have."
+  (or (mime-content-type entity)
+      (if (%default-content-type entity)
+          (make-media-type "message" "rfc822")
+          (make-media-type "text" "plain" (list (cons "charset" "us-ascii"))))))
 
 (defun header-value (entity name)
   "The value of ENTITY's header field NAME (case-insensitive) as a string,
@@ -389,52 +405,88 @@ RAW-HEADER-TEXT) gives raw parameter values."
         (setf (mime-transfer-encoding entity) (normalize-transfer-encoding te)))
       entity)))
 
+(defun %entity-source-octets (source)
+  "SOURCE (octets, a string of octet characters, or a binary stream) as an
+octet vector. A string character above U+00FF signals MIME-PARSE-ERROR."
+  (etypecase source
+    ((vector (unsigned-byte 8)) source)
+    (string
+     (let ((wide (position-if (lambda (c) (> (char-code c) 255)) source)))
+       (when wide
+         (error 'mime-parse-error
+                :message (format nil "a string source is octets, one character each; U+~4,'0X at ~D is not one"
+                                 (char-code (char source wide)) wide))))
+     (%ascii-to-octets source))
+    (stream (let ((buf (make-array 4096 :element-type '(unsigned-byte 8)
+                                        :adjustable t :fill-pointer 0)))
+              (loop with tmp = (make-array 4096 :element-type '(unsigned-byte 8))
+                    for n = (read-sequence tmp source)
+                    do (loop for i from 0 below n
+                             do (vector-push-extend (aref tmp i) buf))
+                    until (< n 4096))
+              (coerce buf '(vector (unsigned-byte 8)))))))
+
+(defun %parse-entity (octets decode digest-part-p)
+  "The entity in OCTETS (header block, blank line, body). DIGEST-PART-P: it
+is a part of a multipart/digest, so it defaults to message/rfc822."
+  (multiple-value-bind (header-end body-start)
+      (%find-header-break octets)
+    (let* ((header-octets (if header-end (subseq octets 0 header-end) octets))
+           (body (if body-start (subseq octets body-start) #()))
+           (entity (make-instance 'mime-entity
+                                  :headers (%parse-header-octets header-octets)
+                                  :default-content-type digest-part-p)))
+      (%apply-headers entity)
+      (%parse-body entity body decode))))
+
+(defun %parse-body (entity body decode)
+  "Fill ENTITY (its Content-Type and transfer encoding set) from BODY, the
+octets after its header block: parts when it is multipart, else content."
+  (if (multipart-p entity)
+      (let* ((type (mime-content-type entity))
+             (boundary (media-type-boundary type))
+             (digest-p (string= "digest" (media-type-subtype type))))
+        (unless boundary
+          (error 'mime-parse-error :message "multipart missing boundary"))
+        (multiple-value-bind (preamble parts epilogue)
+            (%split-multipart body boundary)
+          (setf (mime-preamble entity) preamble
+                (mime-epilogue entity) epilogue
+                (mime-parts entity)
+                (mapcar (lambda (p) (%parse-entity p decode digest-p)) parts))))
+      (setf (mime-content entity)
+            (if decode
+                (decode-content body (mime-transfer-encoding entity))
+                body)))
+  entity)
+
 (defun parse-mime (source &key (decode t))
   "Parse SOURCE (octets, PRINT-MIME's string, or a binary stream) as a MIME
 entity. A header field whose octets are valid UTF-8 is read as UTF-8, any
 other as ISO-8859-1 (and PRINT-MIME writes it back as those octets). A
 string is octets, one character per octet: one holding a character above
-U+00FF signals MIME-PARSE-ERROR."
-  (let ((octets (etypecase source
-                  ((vector (unsigned-byte 8)) source)
-                  (string
-                   (let ((wide (position-if (lambda (c) (> (char-code c) 255)) source)))
-                     (when wide
-                       (error 'mime-parse-error
-                              :message (format nil "a string source is octets, one character each; U+~4,'0X at ~D is not one"
-                                               (char-code (char source wide)) wide))))
-                   (%ascii-to-octets source))
-                  (stream (let ((buf (make-array 4096 :element-type '(unsigned-byte 8)
-                                                      :adjustable t :fill-pointer 0)))
-                            (loop with tmp = (make-array 4096 :element-type '(unsigned-byte 8))
-                                  for n = (read-sequence tmp source)
-                                  do (loop for i from 0 below n
-                                           do (vector-push-extend (aref tmp i) buf))
-                                  until (< n 4096))
-                            (coerce buf '(vector (unsigned-byte 8))))))))
-    (multiple-value-bind (header-end body-start)
-        (%find-header-break octets)
-      (let* ((header-octets (if header-end (subseq octets 0 header-end) octets))
-             (body (if body-start (subseq octets body-start) #()))
-             (entity (make-instance 'mime-entity
-                                    :headers (%parse-header-octets header-octets))))
-        (%apply-headers entity)
-        (if (multipart-p entity)
-            (let ((boundary (and (mime-content-type entity)
-                                 (media-type-boundary (mime-content-type entity)))))
-              (unless boundary
-                (error 'mime-parse-error :message "multipart missing boundary"))
-              (multiple-value-bind (preamble parts epilogue)
-                  (%split-multipart body boundary)
-                (setf (mime-preamble entity) preamble
-                      (mime-epilogue entity) epilogue
-                      (mime-parts entity)
-                      (mapcar (lambda (p) (parse-mime p :decode decode)) parts))))
-            (setf (mime-content entity)
-                  (if decode
-                      (decode-content body (mime-transfer-encoding entity))
-                      body)))
-        entity))))
+U+00FF signals MIME-PARSE-ERROR. A part with no Content-Type keeps
+MIME-CONTENT-TYPE NIL; EFFECTIVE-CONTENT-TYPE gives its RFC default."
+  (%parse-entity (%entity-source-octets source) decode nil))
+
+(defun parse-mime-body (media-type body &key (decode t) transfer-encoding)
+  "Parse BODY as the content of an entity of MEDIA-TYPE, for a caller that
+already has the Content-Type (an HTTP server with a multipart/form-data
+request): no header block to build. MEDIA-TYPE is a MEDIA-TYPE or a string
+to PARSE-MEDIA-TYPE; BODY is octets, a string of octet characters, or a
+binary stream, as for PARSE-MIME. TRANSFER-ENCODING (a string or keyword,
+default 7bit) is the body's Content-Transfer-Encoding. → a MIME-ENTITY with
+that Content-Type and no header fields: multipart gives its parts, anything
+else its content. Signals MIME-PARSE-ERROR (a multipart type without a
+boundary, a body without its delimiters, a bad media type)."
+  (let* ((type (if (media-type-p media-type)
+                   media-type
+                   (parse-media-type media-type)))
+         (entity (make-instance 'mime-entity :content-type type)))
+    (when transfer-encoding
+      (setf (mime-transfer-encoding entity)
+            (normalize-transfer-encoding transfer-encoding)))
+    (%parse-body entity (%entity-source-octets body) decode)))
 
 (defparameter +header-name-acronyms+
   '("MIME" "ID" "MD5" "DKIM" "ARC" "SPF" "IP")
