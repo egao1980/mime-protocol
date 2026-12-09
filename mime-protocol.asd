@@ -1,7 +1,7 @@
 (defsystem "mime-protocol"
   :version "0.4.1"
   :description "CLOS MIME media-type, disposition, CTE, and multipart for cl-stack (RFC 2045/2046/2047/6266)"
-  :author "egao1980"
+  :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "serdes-protocol" "0.2.2") (:version "encoding-protocol" "0.6.0")
                (:version "secrets-protocol" "0.1.3"))
