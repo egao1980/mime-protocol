@@ -200,10 +200,9 @@ no limit) signal MIME-LIMIT-ERROR. Signals MIME-PARSE-ERROR."
         (incf i)
         (multiple-value-bind (value next) (%read-parameter-value string i)
           (setf i next)
-          progn
-            (%check-limit :max-parameters max-parameters (incf count)
-                          "parameters in a media type")
-            (push (cons (string-downcase name) value) parameters))))
+          (%check-limit :max-parameters max-parameters (incf count)
+                        "parameters in a media type")
+          (push (cons (string-downcase name) value) parameters))))
     (make-instance 'media-type
                    :type type
                    :subtype subtype

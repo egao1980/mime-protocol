@@ -300,10 +300,9 @@ value parsed out of it is a RAW-HEADER-TEXT too). Quoted parameter values
                 (%read-form-data-value string i)
                 (%read-parameter-value string i))
           (setf i next)
-          progn
-            (%check-limit :max-parameters max-parameters (incf count)
-                          "parameters in a Content-Disposition")
-            (push (cons (string-downcase name) value) parameters))))
+          (%check-limit :max-parameters max-parameters (incf count)
+                        "parameters in a Content-Disposition")
+          (push (cons (string-downcase name) value) parameters))))
     (setf parameters (nreverse parameters))
     (make-instance 'content-disposition
                    :type type
