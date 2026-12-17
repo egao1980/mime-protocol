@@ -19,7 +19,9 @@ OCI **0.4.1** — `ghcr.io/egao1980/cl-systems/mime-protocol:0.4.1`
 | Format | Wire | Lisp |
 |--------|------|------|
 | `:mime` | RFC 2045 entity | `mime-entity` |
-| `:multipart` | `multipart/form-data` | alist / hash-table of parts |
+| `:multipart` | `multipart/form-data` | encode: alist / hash-table of parts; decode: alist |
+
+Decoding `:multipart` (and http-protocol's `:multipart` deserializer) gives an alist `(name . value)` in part order (0.5.0, #30; it was a hash table), so a repeated name, as a checkbox group or `<input type=file multiple>` sends, keeps every value. A part with no form-data name is `part-N`, N its position. A value is the content octets, a plist `(:filename :content-type :content)` for a file, or the alist of a nested multipart. The alist encodes back to the same form.
 
 Both are binary serdes formats: `serdes-protocol:encode` returns `print-mime-octets`, so `encode-to-octets` passes them on unchanged, and their streams are octets by default (`:element-type 'character` gives one character per octet).
 
@@ -30,6 +32,8 @@ Both are binary serdes formats: `serdes-protocol:encode` returns `print-mime-oct
 `make-text-entity`, `make-binary-entity`, `make-multipart-entity` (any subtype: `mixed`, `alternative`, `related`, `form-data`) nest freely; `print-mime` and `parse-mime` round-trip them, mail layouts like `mixed(alternative(text, html), attachment)` included. Per RFC 2046 §5.1.1 the CRLF before a delimiter belongs to the delimiter, so a part whose content ends in a line break keeps it, and preamble / epilogue come back without it. A delimiter must be followed by `--`, padding or a line break, so `--b` is not found inside `--b2` or `--b-x`. A body part may omit its headers (it starts with a blank line).
 
 A part with no Content-Type keeps `mime-content-type` NIL, so `print-mime` adds no field. `effective-content-type` (0.4.0, #13) gives its RFC default, as Python's `get_content_type()` does: `message/rfc822` for a part of a `multipart/digest` (RFC 2046 §5.1.5), else `text/plain; charset=us-ascii` (RFC 2045 §5.2). For any other entity it is the Content-Type.
+
+Parsing has limits (0.5.0, #29), keyword arguments of `parse-mime` and `parse-mime-body`: `:max-depth` multipart levels (default 64), `:max-parts` body parts at all levels (10000), `:max-header-octets` in one header block (256 KiB), `:max-parameters` in one Content-Type or Content-Disposition (1000; also a keyword of `parse-media-type` and `parse-content-disposition`). NIL is no limit. Going over one signals `mime-limit-error`, a `mime-parse-error` with `mime-limit-error-limit` (the keyword) and `mime-limit-error-maximum`. Inside the limits parsing takes time linear in the input: nested parts are walked by index, delimiters with no line break before them, folded fields, many fields, RFC 2231 continuations and runs of encoded-words no longer cost quadratic time.
 
 `parse-mime-body` (0.4.0, #8) parses a body when the caller already has its media type, as an HTTP server has for a `multipart/form-data` request, so nobody builds a header block to call `parse-mime`:
 

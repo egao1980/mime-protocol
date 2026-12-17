@@ -6,7 +6,8 @@
   (:documentation "Whole MIME entity ↔ print-mime / parse-mime."))
 
 (defclass multipart-serdes-backend (serdes-protocol:serdes-backend) ()
-  (:documentation "Alist/hash-table ↔ multipart/form-data."))
+  (:documentation "Alist/hash-table → multipart/form-data; multipart → an alist
+(name . value) in part order."))
 
 (defun make-mime-serdes-backend ()
   (make-instance 'mime-serdes-backend))
@@ -69,23 +70,28 @@ they are); see %SERDES-PRINT for STREAM."
   (declare (ignore backend))
   (parse-mime source))
 
-(defun %parts-table (entity)
-  (let ((ht (make-hash-table :test #'equal)))
-    (dolist (part (mime-parts entity) ht)
-      (let* ((cd (mime-content-disposition part))
-             (name (or (and cd (disposition-name cd))
-                       (format nil "part-~D" (hash-table-count ht))))
-             (filename (and cd (disposition-filename cd)))
-             (body (if (multipart-p part)
-                       (%parts-table part)
-                       (mime-content part))))
-        (setf (gethash name ht)
-              (if filename
-                  (list :filename filename
-                        :content-type (and (mime-content-type part)
-                                           (format-media-type (mime-content-type part)))
-                        :content body)
-                  body))))))
+(defun %parts-alist (entity)
+  "ENTITY's parts as an alist (name . value) in part order (0.5.0, #30), so
+a repeated name (a checkbox group, several files under one input) keeps
+every value. NAME is the part's form-data name, else part-N with N its
+position. VALUE is the content octets, a plist (:filename :content-type
+:content) for a file, or the alist of a nested multipart."
+  (loop for part in (mime-parts entity)
+        for index from 0
+        collect (let* ((cd (mime-content-disposition part))
+                       (name (or (and cd (disposition-name cd))
+                                 (format nil "part-~D" index)))
+                       (filename (and cd (disposition-filename cd)))
+                       (body (if (multipart-p part)
+                                 (%parts-alist part)
+                                 (mime-content part))))
+                  (cons name
+                        (if filename
+                            (list :filename filename
+                                  :content-type (and (mime-content-type part)
+                                                     (format-media-type (mime-content-type part)))
+                                  :content body)
+                            body)))))
 
 (defmethod serdes-protocol:backend-encode ((backend multipart-serdes-backend) value &key stream)
   "multipart/form-data for HTTP, as octets: no line limit, so no folding
@@ -102,7 +108,7 @@ they are); see %SERDES-PRINT for STREAM."
   (declare (ignore backend))
   (let ((entity (parse-mime source)))
     (if (multipart-p entity)
-        (%parts-table entity)
+        (%parts-alist entity)
         entity)))
 
 (defclass mime-input-stream ()
@@ -204,7 +210,7 @@ HTTP has no line limit, so form-data is not folded."
       (push-codec "*DATA-DESERIALIZERS*" :multipart
                   (lambda (source)
                     (let ((e (parse-mime source)))
-                      (if (multipart-p e) (%parts-table e) e)))))
+                      (if (multipart-p e) (%parts-alist e) e)))))
     t))
 
 (defun use-mime-serdes-backend ()

@@ -60,7 +60,7 @@ ISO-8859-1 octets, an octet vector itself."
          (table (serdes-protocol:decode-octets
                  (serdes-protocol:encode-to-octets (list (cons name "v")) :format :multipart)
                  :format :multipart))
-         (keys (loop for k being the hash-keys of table collect k)))
+         (keys (mapcar #'car table)))
     (ok (equal (list name) keys)
         (format nil "the field name survives encode-to-octets → decode-octets (got ~S)" keys))))
 

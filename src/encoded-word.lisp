@@ -184,18 +184,30 @@ between them. → list of (encoding . octets), or NIL when it is anything else."
           (push (cons encoding octets) words)
           (setf i (+ close 2)))))))
 
+(defun %concatenate-octets (vectors)
+  "VECTORS, octet vectors, as one octet vector."
+  (let ((out (make-array (reduce #'+ vectors :key #'length)
+                         :element-type '(unsigned-byte 8)))
+        (at 0))
+    (dolist (v vectors out)
+      (replace out v :start1 at)
+      (incf at (length v)))))
+
 (defun %decode-encoded-run (run)
   "RUN, a list of (encoding . octets) in order, as one string: adjacent
-octets in one encoding are decoded together. NIL when one does not decode."
+octets in one encoding are decoded together, each group joined once
+(0.5.0, #29). NIL when one does not decode."
   (let ((groups '()))
+    ;; Each group is (encoding octets-n ... octets-1).
     (dolist (word run)
       (if (and groups (eq (car (first groups)) (car word)))
-          (setf (cdr (first groups))
-                (concatenate '(vector (unsigned-byte 8)) (cdr (first groups)) (cdr word)))
-          (push (cons (car word) (cdr word)) groups)))
+          (push (cdr word) (cdr (first groups)))
+          (push (list (car word) (cdr word)) groups)))
     (handler-case
         (let ((strings (mapcar (lambda (group)
-                                 (encoding-protocol:decode (cdr group) :encoding (car group)))
+                                 (encoding-protocol:decode
+                                  (%concatenate-octets (reverse (cdr group)))
+                                  :encoding (car group)))
                                (nreverse groups))))
           (and (every #'stringp strings)
                (format nil "~{~A~}" strings)))
@@ -228,7 +240,7 @@ well-formed encoded-words, or that does not decode, is kept as written."
                   (if run
                       (when blank (push blank run-text))
                       (when blank (write-string blank out)))
-                  (setf run (append (reverse words) run))
+                  (setf run (revappend words run))
                   (push string run-text))
                  (t
                   (flush)

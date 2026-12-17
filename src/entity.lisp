@@ -191,62 +191,71 @@ line breaks of its own: PRINT-MIME folds it."
          (value (%checked-header-value name value #'%header-value-problem)))
     (%put-header entity (string-downcase name) value)))
 
-(defun %crlf-p (octets i)
-  (and (< (1+ i) (length octets))
+(defun %crlf-p (octets i &optional (end (length octets)))
+  (and (< (1+ i) end)
        (= (aref octets i) 13)
        (= (aref octets (1+ i)) 10)))
 
-(defun %lf-p (octets i)
-  (and (< i (length octets)) (= (aref octets i) 10)))
+(defun %lf-p (octets i &optional (end (length octets)))
+  (and (< i end) (= (aref octets i) 10)))
 
-(defun %find-header-break (octets)
-  "→ (values header-end body-start) or NIL. An entity that starts with a
-blank line has no headers (a multipart body part may omit them)."
+(defun %find-header-break (octets &optional (start 0) (end (length octets)))
+  "In OCTETS from START to END: → (values header-end body-start) or NIL. An
+entity that starts with a blank line has no headers (a multipart body part
+may omit them)."
   (cond
-   ((%crlf-p octets 0) (values 0 2))
-   ((%lf-p octets 0) (values 0 1))
-   (t
-    (loop for i from 0 below (length octets)
-          do (cond
-              ((and (%crlf-p octets i)
-                    (< (+ i 3) (length octets))
-                    (%crlf-p octets (+ i 2)))
-               (return (values i (+ i 4))))
-              ((and (%lf-p octets i)
-                    (< (1+ i) (length octets))
-                    (%lf-p octets (1+ i)))
-               (return (values i (+ i 2)))))))))
+    ((%crlf-p octets start end) (values start (+ start 2)))
+    ((%lf-p octets start end) (values start (1+ start)))
+    (t
+     (loop for i from start below end
+           do (cond
+                ((and (%crlf-p octets i end)
+                      (< (+ i 3) end)
+                      (%crlf-p octets (+ i 2) end))
+                 (return (values i (+ i 4))))
+                ((and (%lf-p octets i end)
+                      (< (1+ i) end)
+                      (%lf-p octets (1+ i) end))
+                 (return (values i (+ i 2)))))))))
 
 (defun parse-headers (source)
-  "Parse RFC 5322-ish headers. SOURCE is a string. → alist of (lowercase-name . value)."
-  (let ((lines '())
+  "Parse RFC 5322-ish headers. SOURCE is a string. → alist of (lowercase-name . value).
+A folded field is unfolded once, whatever its number of lines (0.5.0, #29)."
+  (let ((fields '())
+        (pieces '())
         (start 0)
         (n (length source)))
-    (loop while (< start n)
-          do (let ((end (or (position #\Newline source :start start) n)))
-               (let* ((raw (subseq source start end))
-                      (line (if (and (plusp (length raw))
-                                     (char= (char raw (1- (length raw))) #\Return))
-                                (subseq raw 0 (1- (length raw)))
-                                raw)))
+    ;; PIECES: the field being read, its lines in reverse.
+    (flet ((finish ()
+             (when pieces
+               (push (with-output-to-string (o)
+                       (dolist (piece (nreverse pieces))
+                         (write-string piece o)))
+                     fields)
+               (setf pieces '()))))
+      (loop while (< start n)
+            do (let* ((end (or (position #\Newline source :start start) n))
+                      (stop (if (and (> end start) (char= (char source (1- end)) #\Return))
+                                (1- end)
+                                end)))
                  (cond
-                   ((zerop (length line))
+                   ((= stop start)
                     (return))
-                   ((and lines (or (char= (char line 0) #\Space)
-                                   (char= (char line 0) #\Tab)))
-                    (setf (first lines)
-                          (concatenate 'string (first lines) " "
-                                       (string-left-trim '(#\Space #\Tab) line))))
-                   (t (push line lines))))
-               (setf start (1+ end))))
-    (let ((headers '()))
-      (dolist (line (nreverse lines) headers)
-        (let ((colon (position #\: line)))
-          (unless colon
-            (error 'mime-parse-error :message (format nil "header missing ':': ~S" line)))
-          (let ((name (string-downcase (string-trim '(#\Space #\Tab) (subseq line 0 colon))))
-                (value (string-trim '(#\Space #\Tab) (subseq line (1+ colon)))))
-            (setf headers (nconc headers (list (cons name value))))))))))
+                   ((and pieces (member (char source start) '(#\Space #\Tab)))
+                    (push " " pieces)
+                    (push (string-left-trim '(#\Space #\Tab) (subseq source start stop)) pieces))
+                   (t
+                    (finish)
+                    (push (subseq source start stop) pieces)))
+                 (setf start (1+ end))))
+      (finish))
+    (mapcar (lambda (line)
+              (let ((colon (position #\: line)))
+                (unless colon
+                  (error 'mime-parse-error :message (format nil "header missing ':': ~S" line)))
+                (cons (string-downcase (string-trim '(#\Space #\Tab) (subseq line 0 colon)))
+                      (string-trim '(#\Space #\Tab) (subseq line (1+ colon))))))
+            (nreverse fields))))
 
 (defun %octets-to-ascii (octets)
   (encoding-protocol:decode octets :encoding :iso-8859-1))
@@ -275,118 +284,132 @@ recorded raw (%MARK-RAW), each field on its own. → headers."
               (cons (car header) (if raw-p (%mark-raw text) text))))
           (parse-headers (%octets-to-ascii octets))))
 
-(defun %search-octets (pattern haystack &optional (start 0))
-  (let ((plen (length pattern))
-        (hlen (length haystack)))
-    (loop for i from start to (- hlen plen)
+(defun %search-octets (pattern haystack &optional (start 0) (end (length haystack)))
+  (let ((plen (length pattern)))
+    (loop for i from start to (- end plen)
           when (loop for j from 0 below plen
                      always (= (aref pattern j) (aref haystack (+ i j))))
             do (return i))))
 
-(defun %boundary-octets (boundary &optional body)
+(defun %octets-at-p (pattern haystack i end)
+  "Does PATTERN start at I in HAYSTACK, before END?"
+  (and (<= (+ i (length pattern)) end)
+       (loop for j from 0 below (length pattern)
+             always (= (aref pattern j) (aref haystack (+ i j))))))
+
+(defun %boundary-octets (boundary &optional body (start 0) (end (and body (length body))))
   "The octets of \"--BOUNDARY\" in BODY. RFC 2046 boundaries are ASCII; a
 non-ASCII one is UTF-8 when PRINT-MIME wrote it, or one octet per character
-when the Content-Type field was not UTF-8. With BODY, the form that starts
-a line of BODY as a delimiter is used, else the UTF-8 one."
+when the Content-Type field was not UTF-8. With BODY (from START to END),
+the form that starts a line of BODY as a delimiter is used, else the UTF-8
+one."
   (let ((utf-8 (concatenate '(vector (unsigned-byte 8)) #(45 45)
                             (encoding-protocol:encode boundary :encoding :utf-8)))
         (latin-1 (and (every (lambda (c) (< (char-code c) 256)) boundary)
                       (%ascii-to-octets (format nil "--~A" boundary)))))
     (cond
-     ((or (null latin-1) (equalp latin-1 utf-8) (null body)) utf-8)
-     ((%first-delimiter body utf-8) utf-8)
-     ((%first-delimiter body latin-1) latin-1)
-     (t utf-8))))
+      ((or (null latin-1) (equalp latin-1 utf-8) (null body)) utf-8)
+      ((%first-delimiter body utf-8 start end) utf-8)
+      ((%first-delimiter body latin-1 start end) latin-1)
+      (t utf-8))))
 
-(defun %eol-after-boundary (body i)
+(defun %eol-after-boundary (body i &optional (end (length body)))
   "Skip transport-padding and the line ending after a dash-boundary. → index."
-  (loop while (and (< i (length body))
+  (loop while (and (< i end)
                    (or (= (aref body i) 32) (= (aref body i) 9)))
         do (incf i))
   (cond
-    ((%crlf-p body i) (+ i 2))
-    ((%lf-p body i) (1+ i))
+    ((%crlf-p body i end) (+ i 2))
+    ((%lf-p body i end) (1+ i))
     (t i)))
 
-(defun %close-boundary-p (body i dash)
+(defun %close-boundary-p (body i dash &optional (end (length body)))
   (let ((after (+ i (length dash))))
-    (and (<= (+ after 2) (length body))
+    (and (<= (+ after 2) end)
          (= (aref body after) 45)
          (= (aref body (1+ after)) 45))))
 
-(defun %delimiter-end-p (body i)
+(defun %delimiter-end-p (body i &optional (end (length body)))
   "Does a dash-boundary that ends before I really end there? It must be
 followed by \"--\" (a close delimiter), transport padding, a line break or
-the end of BODY, so that \"--b\" is not found inside \"--b2\" or \"--b-x\"
-(Python's email takes neither as a delimiter)."
-  (or (>= i (length body))
+the end of BODY (END), so that \"--b\" is not found inside \"--b2\" or
+\"--b-x\" (Python's email takes neither as a delimiter)."
+  (or (>= i end)
       (member (aref body i) '(32 9 13 10))
       (and (= (aref body i) 45)
-           (< (1+ i) (length body))
+           (< (1+ i) end)
            (= (aref body (1+ i)) 45))))
 
-(defun %next-delimiter (body dash start)
-  "Find the delimiter that ends the part starting at START. DASH is the
-octets of \"--boundary\".
-RFC 2046 §5.1.1: the CRLF before \"--boundary\" belongs to the delimiter,
-not to the part, so a part whose content ends in CRLF keeps it. A bare LF
-is accepted the same way, and a \"--boundary\" with no line break before it
-as a last resort. → (values part-end dash-start) or NIL."
-  (let ((lf-dash (concatenate '(vector (unsigned-byte 8)) #(10) dash)))
-    (loop for from = start then (1+ lf)
-          for lf = (%search-octets lf-dash body from)
-          while lf
-          when (%delimiter-end-p body (+ lf (length lf-dash)))
-            do (return-from %next-delimiter
-                 (values (if (and (> lf start) (= 13 (aref body (1- lf))))
-                             (1- lf)
-                             lf)
-                         (1+ lf))))
-    (loop for from = start then (1+ bare)
-          for bare = (%search-octets dash body from)
-          while bare
-          when (%delimiter-end-p body (+ bare (length dash)))
-            do (return (values bare bare)))))
-
-(defun %first-delimiter (body dash)
-  "Where the first dash-boundary DASH starts a line of BODY, or NIL."
-  (loop for from = 0 then (1+ at)
-        for at = (%search-octets dash body from)
+(defun %first-delimiter (body dash &optional (start 0) (end (length body)))
+  "Where the first dash-boundary DASH starts a line of BODY (from START to
+END), or NIL."
+  (loop for from = start then (1+ at)
+        for at = (%search-octets dash body from end)
         while at
-        when (and (or (zerop at) (= 10 (aref body (1- at))))
-                  (%delimiter-end-p body (+ at (length dash))))
+        when (and (or (= at start) (= 10 (aref body (1- at))))
+                  (%delimiter-end-p body (+ at (length dash)) end))
           return at))
 
-(defun %split-multipart (body boundary)
-  "→ (values preamble parts-octets-list epilogue)"
-  (let* ((dash (%boundary-octets boundary body))
-         (start (%first-delimiter body dash)))
-    (unless start
+(defun %split-multipart (body boundary &optional (start 0) (end (length body)))
+  "BODY from START to END split at BOUNDARY's delimiters, each part counted
+against *MAX-PARTS*. → (values preamble part-ranges epilogue); a range is
+(start . end) in BODY, so no level copies the parts below it (0.5.0, #29).
+RFC 2046 5.1.1: the CRLF before \"--boundary\" belongs to the delimiter,
+not to the part, so a part whose content ends in CRLF keeps it. A bare LF
+is accepted the same way, and a \"--boundary\" with no line break before it
+when no delimiter at a line start follows."
+  (let* ((dash (%boundary-octets boundary body start end))
+         (dash-length (length dash))
+         (lf-dash (concatenate '(vector (unsigned-byte 8)) #(10) dash))
+         (no-lf-delimiter-from nil)
+         (first (%first-delimiter body dash start end)))
+    (unless first
       (error 'mime-parse-error :message "multipart body missing boundary"))
-    (let ((preamble (when (plusp start)
-                      ;; The CRLF before the first delimiter is the delimiter's.
-                      (let ((end (if (and (>= start 2) (%crlf-p body (- start 2)))
-                                     (- start 2)
-                                     (1- start))))
-                        (when (plusp end) (subseq body 0 end)))))
-          (parts '())
-          (i start))
-      (loop
-        ;; I is at a "--boundary" dash-boundary.
-        (unless (and (<= (+ i (length dash)) (length body))
-                     (eql (%search-octets dash body i) i))
-          (error 'mime-parse-error :message "multipart boundary desync"))
-        (when (%close-boundary-p body i dash)
-          (let ((after (%eol-after-boundary body (+ i (length dash) 2))))
-            (return (values preamble (nreverse parts)
-                            (when (< after (length body)) (subseq body after))))))
-        (let ((content-start (%eol-after-boundary body (+ i (length dash)))))
-          (multiple-value-bind (part-end next-dash)
-              (%next-delimiter body dash content-start)
-            (unless part-end
-              (error 'mime-parse-error :message "truncated multipart part"))
-            (push (subseq body content-start part-end) parts)
-            (setf i next-dash)))))))
+    (labels ((next-delimiter (from)
+               ;; → (values part-end dash-start) or NIL. Once no delimiter
+               ;; at a line start follows FROM, none follows a later FROM:
+               ;; remember that, so each part does not scan the rest again.
+               (unless (and no-lf-delimiter-from (>= from no-lf-delimiter-from))
+                 (loop for at = (%search-octets lf-dash body from end)
+                         then (%search-octets lf-dash body (1+ at) end)
+                       while at
+                       when (%delimiter-end-p body (+ at 1 dash-length) end)
+                         do (return-from next-delimiter
+                              (values (if (and (> at from) (= 13 (aref body (1- at))))
+                                          (1- at)
+                                          at)
+                                      (1+ at))))
+                 (setf no-lf-delimiter-from from))
+               (loop for at = (%search-octets dash body from end)
+                       then (%search-octets dash body (1+ at) end)
+                     while at
+                     when (%delimiter-end-p body (+ at dash-length) end)
+                       do (return (values at at)))))
+      (let ((preamble (when (> first start)
+                        ;; The CRLF before the first delimiter is the delimiter's.
+                        (let ((preamble-end (if (and (>= (- first start) 2)
+                                                     (%crlf-p body (- first 2) end))
+                                                (- first 2)
+                                                (1- first))))
+                          (when (> preamble-end start)
+                            (subseq body start preamble-end)))))
+            (parts '())
+            (i first))
+        (loop
+          ;; I is at a "--boundary" dash-boundary.
+          (unless (%octets-at-p dash body i end)
+            (error 'mime-parse-error :message "multipart boundary desync"))
+          (when (%close-boundary-p body i dash end)
+            (let ((after (%eol-after-boundary body (+ i dash-length 2) end)))
+              (return (values preamble (nreverse parts)
+                              (when (< after end) (subseq body after end))))))
+          (let ((content-start (%eol-after-boundary body (+ i dash-length) end)))
+            (multiple-value-bind (part-end next-dash) (next-delimiter content-start)
+              (unless part-end
+                (error 'mime-parse-error :message "truncated multipart part"))
+              (%check-limit :max-parts *max-parts* (incf *parts-seen*) "body parts")
+              (push (cons content-start part-end) parts)
+              (setf i next-dash))))))))
 
 (defun %apply-headers (entity)
   "Read ENTITY's Content-Type, Content-Disposition and
@@ -426,50 +449,76 @@ octet vector. A string character above U+00FF signals MIME-PARSE-ERROR."
                     until (< n 4096))
               (coerce buf '(vector (unsigned-byte 8)))))))
 
-(defun %parse-entity (octets decode digest-part-p)
-  "The entity in OCTETS (header block, blank line, body). DIGEST-PART-P: it
-is a part of a multipart/digest, so it defaults to message/rfc822."
+(defun %parse-entity (octets start end decode digest-part-p depth)
+  "The entity in OCTETS from START to END (header block, blank line, body),
+DEPTH multipart levels down. DIGEST-PART-P: it is a part of a
+multipart/digest, so it defaults to message/rfc822."
   (multiple-value-bind (header-end body-start)
-      (%find-header-break octets)
-    (let* ((header-octets (if header-end (subseq octets 0 header-end) octets))
-           (body (if body-start (subseq octets body-start) #()))
-           (entity (make-instance 'mime-entity
-                                  :headers (%parse-header-octets header-octets)
-                                  :default-content-type digest-part-p)))
-      (%apply-headers entity)
-      (%parse-body entity body decode))))
+      (%find-header-break octets start end)
+    (let ((header-end (or header-end end)))
+      (%check-limit :max-header-octets *max-header-octets* (- header-end start)
+                    "octets in a header block")
+      (let ((entity (make-instance 'mime-entity
+                                   :headers (%parse-header-octets
+                                             (subseq octets start header-end))
+                                   :default-content-type digest-part-p)))
+        (%apply-headers entity)
+        (%parse-body entity octets (or body-start end) end decode depth)))))
 
-(defun %parse-body (entity body decode)
-  "Fill ENTITY (its Content-Type and transfer encoding set) from BODY, the
-octets after its header block: parts when it is multipart, else content."
+(defun %parse-body (entity octets start end decode depth)
+  "Fill ENTITY (its Content-Type and transfer encoding set) from OCTETS from
+START to END, the octets after its header block: parts when it is multipart
+(one level below DEPTH), else content."
   (if (multipart-p entity)
       (let* ((type (mime-content-type entity))
              (boundary (media-type-boundary type))
              (digest-p (string= "digest" (media-type-subtype type))))
         (unless boundary
           (error 'mime-parse-error :message "multipart missing boundary"))
+        (%check-limit :max-depth *max-depth* (1+ depth) "multipart levels")
         (multiple-value-bind (preamble parts epilogue)
-            (%split-multipart body boundary)
+            (%split-multipart octets boundary start end)
           (setf (mime-preamble entity) preamble
                 (mime-epilogue entity) epilogue
                 (mime-parts entity)
-                (mapcar (lambda (p) (%parse-entity p decode digest-p)) parts))))
-      (setf (mime-content entity)
-            (if decode
-                (decode-content body (mime-transfer-encoding entity))
-                body)))
+                (mapcar (lambda (range)
+                          (%parse-entity octets (car range) (cdr range) decode digest-p (1+ depth)))
+                        parts))))
+      (let ((body (subseq octets start end)))
+        (setf (mime-content entity)
+              (if decode
+                  (decode-content body (mime-transfer-encoding entity))
+                  body))))
   entity)
 
-(defun parse-mime (source &key (decode t))
+(defun parse-mime (source &key (decode t)
+                            (max-depth *max-depth*)
+                            (max-parts *max-parts*)
+                            (max-header-octets *max-header-octets*)
+                            (max-parameters *max-parameters*))
   "Parse SOURCE (octets, PRINT-MIME's string, or a binary stream) as a MIME
 entity. A header field whose octets are valid UTF-8 is read as UTF-8, any
 other as ISO-8859-1 (and PRINT-MIME writes it back as those octets). A
 string is octets, one character per octet: one holding a character above
 U+00FF signals MIME-PARSE-ERROR. A part with no Content-Type keeps
-MIME-CONTENT-TYPE NIL; EFFECTIVE-CONTENT-TYPE gives its RFC default."
-  (%parse-entity (%entity-source-octets source) decode nil))
+MIME-CONTENT-TYPE NIL; EFFECTIVE-CONTENT-TYPE gives its RFC default.
+Limits (0.5.0, #29; NIL is none): MAX-DEPTH multipart levels (default 64),
+MAX-PARTS body parts in all (10000), MAX-HEADER-OCTETS in one header block
+(256 KiB), MAX-PARAMETERS in one Content-Type or Content-Disposition
+(1000). Going over one signals MIME-LIMIT-ERROR, a MIME-PARSE-ERROR."
+  (let ((*max-depth* max-depth)
+        (*max-parts* max-parts)
+        (*max-header-octets* max-header-octets)
+        (*max-parameters* max-parameters)
+        (*parts-seen* 0)
+        (octets (%entity-source-octets source)))
+    (%parse-entity octets 0 (length octets) decode nil 0)))
 
-(defun parse-mime-body (media-type body &key (decode t) transfer-encoding)
+(defun parse-mime-body (media-type body &key (decode t) transfer-encoding
+                                          (max-depth *max-depth*)
+                                          (max-parts *max-parts*)
+                                          (max-header-octets *max-header-octets*)
+                                          (max-parameters *max-parameters*))
   "Parse BODY as the content of an entity of MEDIA-TYPE, for a caller that
 already has the Content-Type (an HTTP server with a multipart/form-data
 request): no header block to build. MEDIA-TYPE is a MEDIA-TYPE or a string
@@ -477,16 +526,23 @@ to PARSE-MEDIA-TYPE; BODY is octets, a string of octet characters, or a
 binary stream, as for PARSE-MIME. TRANSFER-ENCODING (a string or keyword,
 default 7bit) is the body's Content-Transfer-Encoding. → a MIME-ENTITY with
 that Content-Type and no header fields: multipart gives its parts, anything
-else its content. Signals MIME-PARSE-ERROR (a multipart type without a
-boundary, a body without its delimiters, a bad media type)."
-  (let* ((type (if (media-type-p media-type)
+else its content. The limits are PARSE-MIME's. Signals MIME-PARSE-ERROR (a
+multipart type without a boundary, a body without its delimiters, a bad
+media type) and MIME-LIMIT-ERROR."
+  (let* ((*max-depth* max-depth)
+         (*max-parts* max-parts)
+         (*max-header-octets* max-header-octets)
+         (*max-parameters* max-parameters)
+         (*parts-seen* 0)
+         (type (if (media-type-p media-type)
                    media-type
                    (parse-media-type media-type)))
-         (entity (make-instance 'mime-entity :content-type type)))
+         (entity (make-instance 'mime-entity :content-type type))
+         (octets (%entity-source-octets body)))
     (when transfer-encoding
       (setf (mime-transfer-encoding entity)
             (normalize-transfer-encoding transfer-encoding)))
-    (%parse-body entity (%entity-source-octets body) decode)))
+    (%parse-body entity octets 0 (length octets) decode 0)))
 
 (defparameter +header-name-acronyms+
   '("MIME" "ID" "MD5" "DKIM" "ARC" "SPF" "IP")

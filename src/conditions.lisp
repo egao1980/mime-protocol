@@ -7,6 +7,22 @@
 
 (define-condition mime-parse-error (mime-error) ())
 
+(define-condition mime-limit-error (mime-parse-error)
+  ((limit :initarg :limit :reader mime-limit-error-limit :initform nil
+          :documentation "The keyword argument that sets the limit: :MAX-DEPTH,
+:MAX-PARTS, :MAX-HEADER-OCTETS or :MAX-PARAMETERS.")
+   (maximum :initarg :maximum :reader mime-limit-error-maximum :initform nil
+            :documentation "The limit's value."))
+  (:report (lambda (c s)
+             (format s "MIME limit ~S (~A) exceeded~@[: ~A~]"
+                     (mime-limit-error-limit c)
+                     (mime-limit-error-maximum c)
+                     (mime-error-message c))))
+  (:documentation
+   "Input over one of PARSE-MIME's limits (nesting depth, number of parts,
+header block octets, parameters in one field), refused before it costs
+more time or memory. A MIME-PARSE-ERROR, so existing handlers see it."))
+
 (define-condition mime-encode-error (mime-error) ())
 
 (define-condition mime-header-error (mime-encode-error)

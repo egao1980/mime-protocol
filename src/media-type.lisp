@@ -162,15 +162,17 @@ each non-ASCII value becomes RAW-HEADER-TEXT of its octets."
               parameters)
       parameters))
 
-(defun parse-media-type (source)
+(defun parse-media-type (source &key (max-parameters *max-parameters*))
   "Parse a Content-Type / media-type SOURCE, a string or a RAW-HEADER-TEXT
 (a parsed field that was not UTF-8: each non-ASCII parameter value parsed
 out of it is a RAW-HEADER-TEXT too). RFC 2231 continuations (name*0=...;
 name*1=...) are joined into one parameter, as for Content-Disposition.
-Signals MIME-PARSE-ERROR."
+More than MAX-PARAMETERS parameters (default *MAX-PARAMETERS*, 1000; NIL
+no limit) signal MIME-LIMIT-ERROR. Signals MIME-PARSE-ERROR."
   (let* ((raw-p (%raw-value-p source))
          (string (string-trim '(#\Space #\Tab #\Return #\Newline) (header-text source)))
          (i 0)
+         (count 0)
          type subtype parameters)
     (when (zerop (length string))
       (error 'mime-parse-error :message "empty media type"))
@@ -198,7 +200,10 @@ Signals MIME-PARSE-ERROR."
         (incf i)
         (multiple-value-bind (value next) (%read-parameter-value string i)
           (setf i next)
-          (push (cons (string-downcase name) value) parameters))))
+          progn
+            (%check-limit :max-parameters max-parameters (incf count)
+                          "parameters in a media type")
+            (push (cons (string-downcase name) value) parameters))))
     (make-instance 'media-type
                    :type type
                    :subtype subtype
