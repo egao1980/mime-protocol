@@ -87,6 +87,9 @@
            #:raw-header-text-p
            #:raw-header-text-octets
            #:make-raw-header-text
-           #:header-text))
+           #:header-text
+           #:mime-limit-error
+           #:mime-limit-error-limit
+           #:mime-limit-error-maximum))
 
 (in-package #:mime-protocol)

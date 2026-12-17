@@ -1,5 +1,5 @@
 (defsystem "mime-protocol"
-  :version "0.4.1"
+  :version "0.5.0"
   :description "CLOS MIME media-type, disposition, CTE, and multipart for cl-stack (RFC 2045/2046/2047/6266)"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -9,6 +9,7 @@
   :pathname "src"
   :components ((:file "package")
                (:file "conditions")
+               (:file "limits")
                (:file "media-type")
                (:file "disposition")
                (:file "cte")
@@ -41,7 +42,8 @@
                (:file "form-data-ext-test")
                (:file "release-037-test")
                (:file "release-040-test")
-               (:file "release-041-test"))
+               (:file "release-041-test")
+               (:file "release-050-test"))
   :perform (test-op (o c)
                     (unless (symbol-call :rove :run c)
                       (error "tests failed for ~A" (component-name c)))))

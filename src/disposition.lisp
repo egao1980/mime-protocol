@@ -194,7 +194,7 @@ octets 41 E9 ...)."
 of them NAME*k* for an encoded one) joined into one parameter at the place
 of its first segment. A set that does not run 0, 1, ... without a gap or a
 repeat is kept as it came. RAW-P: the field was not UTF-8 (see
-%JOIN-SEGMENTS)."
+%JOIN-SEGMENTS). Each set is sorted and checked once (0.5.0, #29)."
   (let ((sets (make-hash-table :test #'equal)))
     (loop for (name . value) in parameters
           do (multiple-value-bind (base index encoded-p) (%continuation-name name)
@@ -202,21 +202,29 @@ repeat is kept as it came. RAW-P: the field was not UTF-8 (see
                  (push (list index encoded-p value) (gethash base sets)))))
     (if (zerop (hash-table-count sets))
         parameters
-        (let ((joined '())
+        (let ((joined (make-hash-table :test #'equal))
               (out '()))
+          ;; Each set becomes its joined parameter, or :KEEP when it has a
+          ;; gap or a repeat.
+          (maphash (lambda (base segments)
+                     (let ((sorted (sort segments #'< :key #'first)))
+                       (setf (gethash base sets)
+                             (if (loop for segment in sorted
+                                       for i from 0
+                                       always (= i (first segment)))
+                                 (%join-segments base sorted raw-p)
+                                 :keep))))
+                   sets)
           (dolist (parameter parameters (nreverse out))
-            (let ((base (%continuation-name (car parameter))))
-              (if (null base)
-                  (push parameter out)
-                  (let ((segments (sort (copy-list (gethash base sets)) #'< :key #'first)))
-                    (cond
-                      ((member base joined :test #'string=))
-                      ((loop for segment in segments
-                             for i from 0
-                             always (= i (first segment)))
-                       (push (%join-segments base segments raw-p) out)
-                       (push base joined))
-                      (t (push parameter out)))))))))))
+            (let* ((base (%continuation-name (car parameter)))
+                   (set (and base (gethash base sets))))
+              (cond
+                ((or (null base) (eq set :keep))
+                 (push parameter out))
+                ((gethash base joined))
+                (t
+                 (push set out)
+                 (setf (gethash base joined) t)))))))))
 
 (defun %form-data-name-problem (parameters)
   "Why form-data PARAMETERS would name a different field or file to
@@ -246,7 +254,7 @@ filename* that reads as the filename itself is kept."
         ((and star (not (equal (%parse-rfc5987 (cdr star)) (cdr plain))))
          "a filename* that differs from its filename (RFC 7578 4.2)")))))
 
-(defun parse-content-disposition (source)
+(defun parse-content-disposition (source &key (max-parameters *max-parameters*))
   "Parse a Content-Disposition value (RFC 6266), a string or a
 RAW-HEADER-TEXT (a parsed field that was not UTF-8: each non-ASCII parameter
 value parsed out of it is a RAW-HEADER-TEXT too). Quoted parameter values
@@ -260,11 +268,13 @@ value parsed out of it is a RAW-HEADER-TEXT too). Quoted parameter values
    here (0.4.0, #11), so a bad charset or octets signal MIME-PARSE-ERROR at
    parse time, with restarts CONTINUE (drop it) and USE-VALUE (another
    value). Elsewhere (mail) an ext-value is kept as it came, so a relayed
-   message still parses, and DISPOSITION-FILENAME decodes it. Signals
-   MIME-PARSE-ERROR."
+   message still parses, and DISPOSITION-FILENAME decodes it. More than
+   MAX-PARAMETERS parameters (default *MAX-PARAMETERS*, 1000; NIL no limit)
+   signal MIME-LIMIT-ERROR. Signals MIME-PARSE-ERROR."
   (let* ((raw-p (%raw-value-p source))
          (string (string-trim '(#\Space #\Tab #\Return #\Newline) (header-text source)))
          (i 0)
+         (count 0)
          type parameters)
     (when (zerop (length string))
       (error 'mime-parse-error :message "empty Content-Disposition"))
@@ -290,7 +300,10 @@ value parsed out of it is a RAW-HEADER-TEXT too). Quoted parameter values
                 (%read-form-data-value string i)
                 (%read-parameter-value string i))
           (setf i next)
-          (push (cons (string-downcase name) value) parameters))))
+          progn
+            (%check-limit :max-parameters max-parameters (incf count)
+                          "parameters in a Content-Disposition")
+            (push (cons (string-downcase name) value) parameters))))
     (setf parameters (nreverse parameters))
     (make-instance 'content-disposition
                    :type type
