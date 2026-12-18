@@ -284,12 +284,43 @@ recorded raw (%MARK-RAW), each field on its own. → headers."
               (cons (car header) (if raw-p (%mark-raw text) text))))
           (parse-headers (%octets-to-ascii octets))))
 
-(defun %search-octets (pattern haystack &optional (start 0) (end (length haystack)))
-  (let ((plen (length pattern)))
-    (loop for i from start to (- end plen)
-          when (loop for j from 0 below plen
-                     always (= (aref pattern j) (aref haystack (+ i j))))
-            do (return i))))
+(defun %pattern-scanner (pattern text &optional (end (length text)))
+  "A function of FROM: the first index >= FROM where PATTERN (a non-empty
+vector) starts in TEXT below END, or NIL. Elements compare with EQL.
+Knuth-Morris-Pratt (#32): FROM never goes back from one call to the next,
+and all calls together read TEXT once, so the whole search costs
+TEXT + PATTERN, whatever PATTERN's length. Overlapping matches are found."
+  (let* ((m (length pattern))
+         (border (make-array m :element-type 'fixnum :initial-element 0))
+         (i 0)
+         (q 0))
+    (declare (type fixnum m i q))
+    ;; BORDER[J]: length of the longest proper prefix of PATTERN[0..J]
+    ;; that is also its suffix.
+    (loop with k fixnum = 0
+          for j from 1 below m
+          do (loop while (and (> k 0) (not (eql (aref pattern j) (aref pattern k))))
+                   do (setf k (aref border (1- k))))
+             (when (eql (aref pattern j) (aref pattern k))
+               (incf k))
+             (setf (aref border j) k))
+    ;; I: the next element of TEXT to read; Q: elements of PATTERN matched
+    ;; just before I.
+    (lambda (from)
+      (when (> from i)
+        (setf i from
+              q 0))
+      (loop while (< i end)
+            do (let ((e (aref text i)))
+                 (loop while (and (> q 0) (not (eql e (aref pattern q))))
+                       do (setf q (aref border (1- q))))
+                 (when (eql e (aref pattern q))
+                   (incf q))
+                 (incf i)
+                 (when (= q m)
+                   (setf q (aref border (1- m)))
+                   (when (>= (- i m) from)
+                     (return (- i m)))))))))
 
 (defun %octets-at-p (pattern haystack i end)
   "Does PATTERN start at I in HAYSTACK, before END?"
@@ -343,12 +374,12 @@ the end of BODY (END), so that \"--b\" is not found inside \"--b2\" or
 (defun %first-delimiter (body dash &optional (start 0) (end (length body)))
   "Where the first dash-boundary DASH starts a line of BODY (from START to
 END), or NIL."
-  (loop for from = start then (1+ at)
-        for at = (%search-octets dash body from end)
-        while at
-        when (and (or (= at start) (= 10 (aref body (1- at))))
-                  (%delimiter-end-p body (+ at (length dash)) end))
-          return at))
+  (let ((next (%pattern-scanner dash body end)))
+    (loop for at = (funcall next start) then (funcall next (1+ at))
+          while at
+          when (and (or (= at start) (= 10 (aref body (1- at))))
+                    (%delimiter-end-p body (+ at (length dash)) end))
+            return at)))
 
 (defun %split-multipart (body boundary &optional (start 0) (end (length body)))
   "BODY from START to END split at BOUNDARY's delimiters, each part counted
@@ -362,6 +393,10 @@ when no delimiter at a line start follows."
          (dash-length (length dash))
          (lf-dash (concatenate '(vector (unsigned-byte 8)) #(10) dash))
          (no-lf-delimiter-from nil)
+         ;; One scanner per pattern for the whole body: each part's search goes
+         ;; on from where the last stopped (#32).
+         (scan-lf-dash (%pattern-scanner lf-dash body end))
+         (scan-dash (%pattern-scanner dash body end))
          (first (%first-delimiter body dash start end)))
     (unless first
       (error 'mime-parse-error :message "multipart body missing boundary"))
@@ -370,8 +405,7 @@ when no delimiter at a line start follows."
                ;; at a line start follows FROM, none follows a later FROM:
                ;; remember that, so each part does not scan the rest again.
                (unless (and no-lf-delimiter-from (>= from no-lf-delimiter-from))
-                 (loop for at = (%search-octets lf-dash body from end)
-                         then (%search-octets lf-dash body (1+ at) end)
+                 (loop for at = (funcall scan-lf-dash from) then (funcall scan-lf-dash (1+ at))
                        while at
                        when (%delimiter-end-p body (+ at 1 dash-length) end)
                          do (return-from next-delimiter
@@ -380,8 +414,7 @@ when no delimiter at a line start follows."
                                           at)
                                       (1+ at))))
                  (setf no-lf-delimiter-from from))
-               (loop for at = (%search-octets dash body from end)
-                       then (%search-octets dash body (1+ at) end)
+               (loop for at = (funcall scan-dash from) then (funcall scan-dash (1+ at))
                      while at
                      when (%delimiter-end-p body (+ at dash-length) end)
                        do (return (values at at)))))
@@ -715,8 +748,9 @@ USE-VALUE restart."
 (defun %delimiter-line-p (text boundary)
   "Does TEXT hold a line that starts with --BOUNDARY as a delimiter, so that
 a parser would end a part there? A line starts after LF or CR, or at 0."
-  (let ((dash (concatenate 'string "--" boundary)))
-    (loop for at = (search dash text) then (search dash text :start2 (1+ at))
+  (let* ((dash (concatenate 'string "--" boundary))
+         (next (%pattern-scanner dash text)))
+    (loop for at = (funcall next 0) then (funcall next (1+ at))
           while at
             thereis (and (or (zerop at)
                              (member (char text (1- at)) '(#\Newline #\Return)))
