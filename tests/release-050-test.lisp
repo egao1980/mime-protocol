@@ -149,3 +149,96 @@ the first (at least 10 ms). A quadratic path takes 16 times."
         "an unnamed part is part-N by its position")
     (ok (equal '("part-0") (mapcar #'car inner)) "a nested multipart is an alist too")
     (ok (string= "b" (%utf8 (cdr (first inner)))))))
+
+;;; 0.5.2: the delimiter search is linear in the body, whatever the
+;;; boundary's length (#32). Boundaries over RFC 2046's 70 characters stay
+;;; accepted.
+
+(defun %long-boundary (n k &key (tail "x") (lead "") bare)
+  "A multipart body around a boundary of K dashes and TAIL, with a run of N
+dashes before a delimiter: in the preamble (after LEAD), or with BARE at
+the end of the part, where no line break comes before the delimiter.
+→ (content-type . body)."
+  (let ((b (concatenate 'string (make-string k :initial-element #\-) tail))
+        (run (make-string n :initial-element #\-))
+        (crlf (coerce '(#\Return #\Newline) 'string)))
+    (cons (format nil "multipart/mixed; boundary=\"~A\"" b)
+          (if bare
+              (concatenate 'string "--" b crlf crlf "part" run "--" b "--")
+              (concatenate 'string lead run crlf "--" b crlf crlf "part" crlf "--" b "--")))))
+
+(defun %parse-pair (pair)
+  (parse-mime-body (car pair) (cdr pair)))
+
+(defun %boundary-cost-flat-p (make n k)
+  "Parse (MAKE N K) and (MAKE N (* 32 K)): the second takes under 4 times
+the first (at least 10 ms). A search that costs body × boundary takes 32
+times."
+  (let* ((short (funcall make n k))
+         (long (funcall make n (* 32 k)))
+         (a (max (%seconds (lambda () (%parse-pair short))) 1/100))
+         (b (%seconds (lambda () (%parse-pair long)))))
+    (< b (* 4 a))))
+
+(defun %crlf-lines (&rest lines)
+  (format nil (format nil "~~{~~A~~^~C~C~~}" #\Return #\Newline) lines))
+
+(defun %shape (entity)
+  "ENTITY as (:pre preamble :parts shapes :epi epilogue), a leaf as its text."
+  (if (mime-parts entity)
+      (list :pre (and (mime-preamble entity) (%utf8 (mime-preamble entity)))
+            :parts (mapcar #'%shape (mime-parts entity))
+            :epi (and (mime-epilogue entity) (%utf8 (mime-epilogue entity))))
+      (%utf8 (mime-content entity))))
+
+(deftest boundary-search-scales-linearly
+  (ok (%boundary-cost-flat-p #'%long-boundary 20000 40)
+      "boundary grows, body fixed: a run of dashes in the preamble")
+  (ok (%boundary-cost-flat-p (lambda (n k) (%long-boundary n k :tail "" :lead "x")) 20000 40)
+      "boundary of dashes only: a match at every octet")
+  (ok (%boundary-cost-flat-p (lambda (n k) (%long-boundary n k :bare t)) 20000 40)
+      "boundary grows: a delimiter with no line break before it")
+  (ok (%linear-p (lambda (n) (%long-boundary n 1000)) #'%parse-pair 5000)
+      "body grows, long boundary")
+  (ok (%linear-p (lambda (n) (%long-boundary n 1000 :bare t)) #'%parse-pair 5000)
+      "body grows, long boundary, bare delimiter"))
+
+(deftest boundary-search-results
+  (ok (equal '(:pre "-----" :parts ("part") :epi nil)
+             (%shape (%parse-pair (%long-boundary 5 3)))))
+  (ok (equal '(:pre "x-----" :parts ("part") :epi nil)
+             (%shape (%parse-pair (%long-boundary 5 3 :tail "" :lead "x"))))
+      "a boundary of dashes inside a run of dashes")
+  (ok (equal '(:pre nil :parts ("part-----") :epi nil)
+             (%shape (%parse-pair (%long-boundary 5 3 :bare t)))))
+  (ok (equal (list :pre (%crlf-lines "--aaaaaaa" "--aaaaaaaaab")
+                   :parts (list (%crlf-lines "one" "--aaaaaaaaab") "two")
+                   :epi "epi")
+             (%shape (parse-mime-body "multipart/mixed; boundary=aaaaaaaab"
+                                      (%crlf-lines "--aaaaaaa" "--aaaaaaaaab" "--aaaaaaaab" ""
+                                                   "one" "--aaaaaaaaab" "--aaaaaaaab" ""
+                                                   "two" "--aaaaaaaab--" "epi"))))
+      "a boundary with a repeated prefix: near misses stay in the parts")
+  (ok (equal (list :pre "--" :parts (list (%crlf-lines "x" "-----a" "y")) :epi nil)
+             (%shape (parse-mime-body "multipart/mixed; boundary=\"--a\""
+                                      (%crlf-lines "--" "----a" "" "x" "-----a" "y" "----a--"))))
+      "a delimiter must start the line")
+  (ok (equal '(:pre "x----" :parts ("p") :epi "epi")
+             (%shape (parse-mime-body "multipart/mixed; boundary=\"-\""
+                                      (%crlf-lines "x----" "---" "" "p" "-----" "epi"))))
+      "overlapping matches; a close delimiter right after the boundary")
+  (ok (equal (list :pre nil :parts (list (%crlf-lines "x --b y" "--b-x" "--b2")) :epi nil)
+             (%shape (parse-mime-body "multipart/mixed; boundary=b"
+                                      (%crlf-lines (format nil "--b ~C" #\Tab) "" "x --b y" "--b-x" "--b2"
+                                                   (format nil "--b-- ~C" #\Tab) ""))))
+      "transport padding; --b-x and --b2 are not delimiters of b")
+  (ok (equal '(:pre nil :parts ("x") :epi nil)
+             (%shape (parse-mime-body "multipart/mixed; boundary=\"-\""
+                                      (%crlf-lines "---" "" "x-----"))))
+      "a bare close delimiter inside a run of dashes")
+  (dolist (pair '(("ab" "abab") ("abab" "ab")))
+    (destructuring-bind (outer inner) pair
+      (ok (equal '(:pre nil :parts ((:pre nil :parts ("inner") :epi nil) "second") :epi nil)
+                 (%shape (parse-mime (format nil "Content-Type: multipart/mixed; boundary=~A~%~%--~A~%Content-Type: multipart/mixed; boundary=~A~%~%--~A~%~%inner~%--~A--~%--~A~%~%second~%--~A--~%"
+                                             outer outer inner inner inner outer outer))))
+          (format nil "nested boundaries ~A around ~A" outer inner)))))
