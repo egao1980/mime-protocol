@@ -90,6 +90,7 @@
            #:header-text
            #:mime-limit-error
            #:mime-limit-error-limit
-           #:mime-limit-error-maximum))
+           #:mime-limit-error-maximum
+           #:charset-superset))
 
 (in-package #:mime-protocol)

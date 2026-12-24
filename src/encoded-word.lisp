@@ -109,12 +109,25 @@ SET-HEADER does (restart USE-VALUE): a line break is refused, not encoded."
         (write-string blank out))
       (get-output-stream-string out))))
 
+(defparameter *charset-supersets* '((:shift-jis . :cp932) (:gb2312 . :gbk))
+  "Encoding named by a MIME label → the superset mail really uses under that
+label (WHATWG Encoding: shift_jis is Windows-31J, gb2312 is GBK).")
+
+(defun charset-superset (encoding)
+  "The encoding to read and write MIME text labelled ENCODING (a keyword from
+ENCODING-PROTOCOL:FIND-ENCODING): :CP932 for :SHIFT-JIS, :GBK for :GB2312, as
+mail clients and WHATWG Encoding do; any other ENCODING as it is.
+encoding-protocol (0.18.0) keeps each name to its Python codec, so the label
+mapping is MIME's."
+  (or (cdr (assoc encoding *charset-supersets*)) encoding))
+
 (defun %charset-encoding (charset)
   "The encoding-protocol name for MIME CHARSET (an RFC 2231 *language
 suffix dropped), or NIL when there is none: an unknown name, a transfer
 encoding, or a charset whose system is not loaded and does not load
 (ENCODING-UNKNOWN-ENCODING). Names resolve through
-ENCODING-PROTOCOL:FIND-ENCODING, which never interns a symbol."
+ENCODING-PROTOCOL:FIND-ENCODING, which never interns a symbol, then
+CHARSET-SUPERSET (shift_jis reads as CP932, gb2312 as GBK)."
   (let ((name (subseq charset 0 (position #\* charset))))
     (handler-case
         (multiple-value-bind (encoding unloaded-system) (encoding-protocol:find-encoding name)
@@ -122,7 +135,7 @@ ENCODING-PROTOCOL:FIND-ENCODING, which never interns a symbol."
                (null unloaded-system)
                (not (member encoding '(:base64 :base64url :base32 :base32hex :base16
                                        :quoted-printable :rle)))
-               encoding))
+               (charset-superset encoding)))
       (encoding-protocol:encoding-unknown-encoding () nil))))
 
 (defun %decode-q (text)
