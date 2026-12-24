@@ -16,6 +16,28 @@
      ("=?windows-1250?q?=8A?=" (string (code-char #x160))))
   (ok (equal text (decode-header-text wire)) (format nil "~S → ~S" wire (decode-header-text wire))))
 
+;;; encoding-protocol#8 (0.18.0): shift_jis and gb2312 are Python's strict
+;;; codecs there. Mail labels Windows-31J text shift_jis and GBK text gb2312,
+;;; so MIME reads those labels as the supersets (WHATWG Encoding).
+(deftest-parametrize mime-labels-read-as-supersets
+    ((wire text)
+     ;; 87 40 (①) is CP932 only; 81 60 is U+FF5E in CP932, U+301C in Shift_JIS.
+     ("=?shift_jis?q?=87=40=81=60?=" (coerce (list (code-char #x2460) (code-char #xFF5E)) 'string))
+     ("=?Shift_JIS?B?h0CBYA==?=" (coerce (list (code-char #x2460) (code-char #xFF5E)) 'string))
+     ;; 9C 79 (測) is GBK only.
+     ("=?gb2312?q?=9C=79?=" (string (code-char #x6E2C)))
+     ("=?EUC-CN?q?=9C=79?=" (string (code-char #x6E2C))))
+  (ok (equal text (decode-header-text wire)) (format nil "~S → ~S" wire (decode-header-text wire))))
+
+(deftest charset-superset-maps-mail-labels
+  (ok (eq :cp932 (charset-superset :shift-jis)))
+  (ok (eq :gbk (charset-superset :gb2312)))
+  (ok (eq :euc-jp (charset-superset :euc-jp)))
+  (ok (eq :utf-8 (charset-superset :utf-8)))
+  (ok (equalp #(#x87 #x40)
+              (mime-content (make-text-entity (string (code-char #x2460)) :charset "Shift_JIS")))
+      "a Shift_JIS-labelled entity encodes as CP932"))
+
 (deftest an-unknown-charset-name-is-not-interned
   (let* ((charset (format nil "x-no-such-charset-~36R" (random (expt 36 8))))
          (wire (format nil "=?~A?b?SGk=?=" charset)))
