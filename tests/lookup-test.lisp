@@ -33,6 +33,23 @@
     (ok (string= "gzip" enc)))
   (ok (string= "application/x-bzip2" (lookup-mime "x.bz2"))))
 
+;;; mime-protocol#39: files a web build ships.
+(deftest-parametrize guess-type-web-build
+    ((name type encoding)
+     ("Icons.otf" "font/otf" nil)
+     ("main.dart.js.map" "application/json" nil)
+     ("site.webmanifest" "application/manifest+json" nil)
+     ("font.eot" "application/vnd.ms-fontobject" nil)
+     ("pic.avif" "image/avif" nil)
+     ("beep.wav" "audio/wav" nil)
+     ("app.js.br" "text/javascript" "br")
+     ("only.br" nil "br")
+     ("main.dart.wasm" "application/wasm" nil)
+     ("a.js.gz" "text/javascript" "gzip"))
+  (multiple-value-bind (got-type got-encoding) (guess-type name)
+    (ok (equal type got-type))
+    (ok (equal encoding got-encoding))))
+
 (deftest add-type-roundtrip
   (unwind-protect
        (progn

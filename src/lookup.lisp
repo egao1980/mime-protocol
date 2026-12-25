@@ -44,6 +44,12 @@
     ("woff" . "font/woff")
     ("woff2" . "font/woff2")
     ("ttf" . "font/ttf")
+    ("otf" . "font/otf")
+    ("eot" . "application/vnd.ms-fontobject")
+    ("map" . "application/json")
+    ("webmanifest" . "application/manifest+json")
+    ("avif" . "image/avif")
+    ("wav" . "audio/wav")
     ("form" . "application/x-www-form-urlencoded")))
 
 (defparameter *mime-extensions*
@@ -92,6 +98,7 @@
 
 (defparameter *content-encodings*
   '(("gz" . "gzip")
+    ("br" . "br")
     ("bz2" . "bzip2")
     ("xz" . "xz")
     ("lzma" . "lzma")
