@@ -44,6 +44,15 @@ edits are new text, written as UTF-8."
 (defmethod make-load-form ((object raw-header-text) &optional environment)
   (make-load-form-saving-slots object :environment environment))
 
+(defmethod print-object ((object raw-header-text) stream)
+  "With *PRINT-READABLY* the octets go out as a general vector: a Lisp may
+refuse an (UNSIGNED-BYTE 8) one, because #(...) reads back without the
+element type (CLHS 22.1.3.8). The value read back is EQUALP to OBJECT."
+  (let ((octets (raw-header-text-octets object)))
+    (if (and *print-readably* (not (typep octets 'simple-vector)))
+        (call-next-method (make-raw-header-text :octets (coerce octets 'simple-vector)) stream)
+        (call-next-method))))
+
 (defun %mark-raw (string)
   "STRING, one character per octet, as RAW-HEADER-TEXT of those octets."
   (make-raw-header-text :octets (map '(vector (unsigned-byte 8)) #'char-code string)))

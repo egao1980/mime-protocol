@@ -66,6 +66,19 @@
       (ok (search (%r2-octets "Subject: " +r37-privet+ 13 10) (print-mime-octets entity))
           "the Subject goes out as its octets"))))
 
+(deftest a-raw-header-prints-readably-without-read-eval
+  ;; #36: a Lisp may refuse to print an (unsigned-byte 8) vector readably
+  ;; (Miser does), so the octets are printed as a general vector.
+  (let* ((raw (cdr (assoc "subject" (mime-headers (%r37-raw-message)) :test #'string=)))
+         (text (with-standard-io-syntax
+                   (let ((*read-eval* nil)) (prin1-to-string raw))))
+         (read (with-standard-io-syntax
+                   (let ((*read-eval* nil)) (read-from-string text)))))
+    (ok (search "#(207 " text) "the octets are a plain #(...)")
+    (ok (raw-header-text-p read))
+    (ok (equalp raw read))
+    (ok (string= (header-text raw) (header-text read)))))
+
 (deftest a-new-string-is-new-text
   ;; SET-HEADER of the field's own text (a fresh string) is new text: UTF-8.
   (let ((e (%r37-raw-message)))
