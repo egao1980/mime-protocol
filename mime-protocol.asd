@@ -1,10 +1,11 @@
 (defsystem "mime-protocol"
-  :version "0.6.2"
+  :version "0.7.0"
   :description "CLOS MIME media-type, disposition, CTE, and multipart for cl-stack (RFC 2045/2046/2047/6266)"
   :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "serdes-protocol" "0.2.2") (:version "encoding-protocol" "0.18.0")
-               (:version "secrets-protocol" "0.1.3"))
+               (:version "secrets-protocol" "0.1.3")
+               (:version "buffer-protocol/octets" "0.7.0"))
   :serial t
   :pathname "src"
   :components ((:file "package")
@@ -20,7 +21,7 @@
   :in-order-to ((test-op (test-op "mime-protocol/tests"))))
 
 (defsystem "mime-protocol/tests"
-  :depends-on ("mime-protocol" "serdes-protocol" (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2"))
+  :depends-on ("mime-protocol" "serdes-protocol" "trivial-gray-streams" (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2"))
   :pathname "tests"
   :serial t
   :components ((:file "package")
@@ -44,6 +45,7 @@
                (:file "release-040-test")
                (:file "release-041-test")
                (:file "release-050-test")
+               (:file "release-070-test")
                (:file "compile-warnings-test"))
   :perform (test-op (o c)
                     (unless (symbol-call :rove :run c)

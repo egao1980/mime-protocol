@@ -9,8 +9,8 @@
 
 (define-condition mime-limit-error (mime-parse-error)
   ((limit :initarg :limit :reader mime-limit-error-limit :initform nil
-          :documentation "The keyword argument that sets the limit: :MAX-DEPTH,
-:MAX-PARTS, :MAX-HEADER-OCTETS or :MAX-PARAMETERS.")
+          :documentation "The keyword argument that sets the limit: :MAX-OCTETS,
+:MAX-DEPTH, :MAX-PARTS, :MAX-HEADER-OCTETS or :MAX-PARAMETERS.")
    (maximum :initarg :maximum :reader mime-limit-error-maximum :initform nil
             :documentation "The limit's value."))
   (:report (lambda (c s)

@@ -3,6 +3,9 @@
 ;;;; Parse limits (0.5.0, #29). PARSE-MIME and PARSE-MIME-BODY bind these
 ;;;; from their keyword arguments; NIL is no limit.
 
+(defvar *max-octets* (* 64 1024 1024)
+  "PARSE-MIME's default :MAX-OCTETS: octets read from a stream source.")
+
 (defvar *max-depth* 64
   "PARSE-MIME's default :MAX-DEPTH: multipart levels, one inside the other.")
 

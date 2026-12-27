@@ -461,9 +461,13 @@ RAW-HEADER-TEXT) gives raw parameter values."
         (setf (mime-transfer-encoding entity) (normalize-transfer-encoding te)))
       entity)))
 
-(defun %entity-source-octets (source)
+(defun %entity-source-octets (source max-octets given-p)
   "SOURCE (octets, a string of octet characters, or a binary stream) as an
-octet vector. A string character above U+00FF signals MIME-PARSE-ERROR."
+octet vector. A string character above U+00FF signals MIME-PARSE-ERROR. A
+stream with more than MAX-OCTETS signals MIME-LIMIT-ERROR and is not read to
+its end; octets and strings do so only when the caller gave the limit (GIVEN-P)."
+  (when (and given-p (not (streamp source)))
+    (%check-limit :max-octets max-octets (length source) "octets"))
   (etypecase source
     ((vector (unsigned-byte 8)) source)
     (string
@@ -473,14 +477,11 @@ octet vector. A string character above U+00FF signals MIME-PARSE-ERROR."
                 :message (format nil "a string source is octets, one character each; U+~4,'0X at ~D is not one"
                                  (char-code (char source wide)) wide))))
      (%ascii-to-octets source))
-    (stream (let ((buf (make-array 4096 :element-type '(unsigned-byte 8)
-                                        :adjustable t :fill-pointer 0)))
-              (loop with tmp = (make-array 4096 :element-type '(unsigned-byte 8))
-                    for n = (read-sequence tmp source)
-                    do (loop for i from 0 below n
-                             do (vector-push-extend (aref tmp i) buf))
-                    until (< n 4096))
-              (coerce buf '(vector (unsigned-byte 8)))))))
+    (stream (handler-case (values (buffer-protocol:read-stream-octets source :max max-octets))
+              (buffer-protocol:buffer-limit-exceeded (c)
+                (%check-limit :max-octets max-octets
+                              (buffer-protocol:buffer-limit-exceeded-actual c)
+                              "octets read"))))))
 
 (defun %parse-entity (octets start end decode digest-part-p depth)
   "The entity in OCTETS from START to END (header block, blank line, body),
@@ -525,6 +526,7 @@ START to END, the octets after its header block: parts when it is multipart
   entity)
 
 (defun parse-mime (source &key (decode t)
+                            (max-octets *max-octets* max-octets-p)
                             (max-depth *max-depth*)
                             (max-parts *max-parts*)
                             (max-header-octets *max-header-octets*)
@@ -535,7 +537,9 @@ other as ISO-8859-1 (and PRINT-MIME writes it back as those octets). A
 string is octets, one character per octet: one holding a character above
 U+00FF signals MIME-PARSE-ERROR. A part with no Content-Type keeps
 MIME-CONTENT-TYPE NIL; EFFECTIVE-CONTENT-TYPE gives its RFC default.
-Limits (0.5.0, #29; NIL is none): MAX-DEPTH multipart levels (default 64),
+Limits (0.5.0, #29; NIL is none): MAX-OCTETS in the whole message (0.7.0,
+#42: 64 MiB for a stream; octets and strings are in memory already and are
+held to it only when you give it), MAX-DEPTH multipart levels (default 64),
 MAX-PARTS body parts in all (10000), MAX-HEADER-OCTETS in one header block
 (256 KiB), MAX-PARAMETERS in one Content-Type or Content-Disposition
 (1000). Going over one signals MIME-LIMIT-ERROR, a MIME-PARSE-ERROR."
@@ -544,10 +548,11 @@ MAX-PARTS body parts in all (10000), MAX-HEADER-OCTETS in one header block
         (*max-header-octets* max-header-octets)
         (*max-parameters* max-parameters)
         (*parts-seen* 0)
-        (octets (%entity-source-octets source)))
+        (octets (%entity-source-octets source max-octets max-octets-p)))
     (%parse-entity octets 0 (length octets) decode nil 0)))
 
 (defun parse-mime-body (media-type body &key (decode t) transfer-encoding
+                                          (max-octets *max-octets* max-octets-p)
                                           (max-depth *max-depth*)
                                           (max-parts *max-parts*)
                                           (max-header-octets *max-header-octets*)
@@ -571,7 +576,7 @@ media type) and MIME-LIMIT-ERROR."
                    media-type
                    (parse-media-type media-type)))
          (entity (make-instance 'mime-entity :content-type type))
-         (octets (%entity-source-octets body)))
+         (octets (%entity-source-octets body max-octets max-octets-p)))
     (when transfer-encoding
       (setf (mime-transfer-encoding entity)
             (normalize-transfer-encoding transfer-encoding)))
