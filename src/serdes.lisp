@@ -42,19 +42,17 @@ STREAM, one character per octet to a character STREAM."
     (write-sequence (print-mime-octets entity :max-line-length max-line-length) stream)
     (values))))
 
-(defun %source-octets (stream)
-  "All of STREAM as PARSE-MIME's source: octets from a binary stream, the
-characters (one per octet) of a character stream."
+(defun %stream-source (stream)
+  "STREAM as PARSE-MIME's source: a binary stream as it is, the characters (one
+per octet) of a character stream, at most *MAX-OCTETS*."
   (if (subtypep (stream-element-type stream) 'character)
       (with-output-to-string (o)
         (loop for c = (read-char stream nil nil)
+              for n from 1
               while c
-              do (write-char c o)))
-      (let ((buffer (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
-        (loop for b = (read-byte stream nil nil)
-              while b
-              do (vector-push-extend b buffer))
-        (coerce buffer '(vector (unsigned-byte 8))))))
+              do (%check-limit :max-octets *max-octets* n "octets read")
+                 (write-char c o)))
+      stream))
 
 (defmethod serdes-protocol:backend-encode ((backend mime-serdes-backend) value &key stream)
   "The entity's octets (a binary format: ENCODE-TO-OCTETS passes them on as
@@ -177,7 +175,7 @@ characters, one per octet."
       :eof
       (progn
         (setf (mime-stream-done-p stream) t)
-        (parse-mime (%source-octets (serdes-protocol:underlying-stream stream))))))
+        (parse-mime (%stream-source (serdes-protocol:underlying-stream stream))))))
 
 (defmethod serdes-protocol:stream-encode-value ((stream mime-output-stream) value &key)
   "Write VALUE, an entity or form fields (multipart/form-data, not folded),
